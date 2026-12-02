@@ -13,6 +13,9 @@
 /RoboTwin/policy/pi0_ee_five/reports/
 /RoboTwin/policy/pi0_ee_five/runs/
 /RoboTwin/policy/pi0_ee_five/logs/
+/RoboTwin/policy/pi0_ee_ten/assets/
+/RoboTwin/policy/pi0_cluster_lora/assets/
+/RoboTwin/policy/pi0_cluster_router/assets/
 /RoboTwin/policy/pi0/training_data/
 /RoboTwin/policy/pi0/processed_data/
 /RoboTwin/envs/curobo/

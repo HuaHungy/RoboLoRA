@@ -5,12 +5,13 @@ import json
 import logging
 from pathlib import Path
 
-from common import CLUSTERS, PI0, build_config, latest_checkpoint, load_module, read_settings, repo_id, setup, write_json
+from common import (PI0, SUPPORTED_CLUSTERS, build_config, latest_checkpoint, load_module,
+                    read_settings, repo_id, setup, write_json)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--cluster', type=int, choices=CLUSTERS, required=True)
+    parser.add_argument('--cluster', type=int, choices=SUPPORTED_CLUSTERS, required=True)
     parser.add_argument('--run-dir', type=Path, required=True)
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()

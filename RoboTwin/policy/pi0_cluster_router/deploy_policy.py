@@ -1,6 +1,5 @@
 """Deploy the routed seven-expert model with RoboTwin's native EE control."""
 
-import json
 from pathlib import Path
 from time import perf_counter
 
@@ -11,14 +10,14 @@ from pi0_ee_five.deploy_policy import encode_observation
 
 class RoutedEEPolicy:
     def __init__(self, settings, run_dir, checkpoint, execute_steps=10, diffusion_steps=10):
-        from .common import JOINT_REPO, build_config
+        from .common import build_config
         from openpi.policies.policy_config import create_trained_policy
 
         cfg = build_config(settings, run_dir)
         self.policy = create_trained_policy(
             cfg,
             checkpoint,
-            robotwin_repo_id=JOINT_REPO,
+            robotwin_repo_id=settings["joint_repo"],
             sample_kwargs={"num_steps": diffusion_steps},
         )
         self.execute_steps = execute_steps
@@ -29,8 +28,10 @@ class RoutedEEPolicy:
 
 
 def get_model(usr_args):
+    from .common import read_settings
+
     run_dir = Path(usr_args["run_dir"])
-    settings = json.loads((run_dir / "run_config.json").read_text())
+    settings = read_settings(run_dir / "run_config.json")
     return RoutedEEPolicy(
         settings,
         run_dir,

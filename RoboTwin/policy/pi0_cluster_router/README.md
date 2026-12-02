@@ -111,3 +111,60 @@ RoboTwin/policy/pi0/.venv/bin/python \
   RoboTwin/policy/pi0_cluster_router/analyze_training.py \
   --run-dir RoboTwin/policy/pi0_cluster_router/runs/cluster7_top3_router_b4_s5000
 ```
+
+## Vector-affinity Top-8 on Baseline100
+
+`config_vector_top8_baseline100.json` defines the fair comparison against Baseline100. It trains on the
+single merged dataset `robotwin_five_pi0_ee_subset20_seed42` (five tasks, 20 trajectories per task, 100 total)
+and reuses that dataset's 32D normalization. The frozen expert order follows the task/episode-balanced vector
+affinity ranking: `8, 24, 31, 9, 6, 21, 27, 3`. The router selects Top-3 independently for each of ten LoRA
+groups; the Pi0 backbone and eight historical experts remain frozen, while the MLP router and residual LoRA
+branch train for 5,000 steps with global batch 4.
+
+The new bank and assets use separate names, so the historical seven-expert experiment remains reproducible:
+
+- `expert_bank/cluster8_vector_top3_lora_bank.{npz,json}`
+- `assets/cluster8_vector_top3_router_baseline100_pi0_ee/`
+- `runs/cluster8_vector_top3_router_baseline100_b4_s5000/`
+
+Run preparation, training, and five 20-episode video evaluations from the repository root:
+
+```bash
+export OPENPI_DATA_HOME=/home/huahungy/.cache/openpi
+CONFIG="$PWD/RoboTwin/policy/pi0_cluster_router/config_vector_top8_baseline100.json"
+RUN_NAME=cluster8_vector_top3_router_baseline100_b4_s5000
+
+bash RoboTwin/policy/pi0_cluster_router/run.sh prepare --config "$CONFIG"
+
+bash RoboTwin/policy/pi0_cluster_router/run.sh train \
+  --config "$CONFIG" --gpu 0 --batch-size 4 --train-steps 5000 \
+  --save-interval 1000 --run-name "$RUN_NAME" --reuse-bank
+
+bash RoboTwin/policy/pi0_cluster_router/run.sh eval \
+  --gpu 0 --run-name "$RUN_NAME" --checkpoint-step 5000 \
+  --eval-episodes 20 --eval-seed 0
+```
+
+## Batch-32 server comparison
+
+`config_vector_top8_baseline100_b32.json` is the direct batch-32 counterpart of the completed batch-4
+vector-affinity experiment. It keeps the same 100 trajectories, expert order, Top-3 router, 5,000 steps,
+learning rate and warmup, while setting global batch size 32 and four-way FSDP. Checkpoints at 1,000,
+2,000, 3,000, 4,000 and 5,000 are retained.
+
+The packaged expert bank is verified by byte size, cluster order, Top-K contract and SHA256 before training.
+Run it on four visible GPUs with:
+
+```bash
+cd /workspace/RoboLoRA
+nohup env \
+  OPENPI_DATA_HOME="$PWD/transfer/openpi" \
+  GPU_IDS=0,1,2,3 \
+  FSDP_DEVICES=4 \
+  STAGE=train \
+  bash RoboTwin/policy/pi0_cluster_router/run_vector_top8_baseline100_b32.sh \
+  > ours5_vector_top8_b32_s5000.log 2>&1 &
+```
+
+Evaluation is deliberately separate so training servers without RoboTwin rendering dependencies can finish
+the checkpoint first. Set `STAGE=eval CHECKPOINT_STEP=5000` to run the five 20-episode video evaluations.

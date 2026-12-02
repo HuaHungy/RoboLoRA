@@ -1,0 +1,34 @@
+{
+  "tasks": [
+    "adjust_bottle", "click_alarmclock", "place_can_basket",
+    "place_container_plate", "rotate_qrcode", "handover_block",
+    "lift_pot", "open_laptop", "stack_blocks_two", "shake_bottle"
+  ],
+  "clusters": [4, 23, 25, 8, 3, 6, 31, 19],
+  "joint_repo": "robotwin_ten_pi0_ee_subset10_seed42",
+  "config_name": "cluster8_ten_top3_router_baseline100_pi0_ee",
+  "dataset_root": "../../../data_clustering/data/merged",
+  "pretrained_params": "../../../transfer/openpi/openpi-assets/checkpoints/pi0_base/params",
+  "cluster_training_summaries": [
+    "../pi0_cluster_lora/runs/ten_top8_lorahub_e20_b32/training_summary.json"
+  ],
+  "bank_path": "expert_bank/ten_top8_top3_lora_bank.npz",
+  "bank_metadata": "expert_bank/ten_top8_top3_lora_bank.json",
+  "source_joint_assets": "../pi0_ee_ten/assets/joint_pi0_ee_ten_lora/robotwin_ten_pi0_ee_subset10_seed42",
+  "assets_root": "assets",
+  "batch_size": 32,
+  "num_train_steps": 10000,
+  "num_workers": 2,
+  "seed": 42,
+  "peak_lr": 0.00001,
+  "warmup_steps": 500,
+  "save_interval": 2000,
+  "keep_period": 2000,
+  "action_horizon": 50,
+  "fsdp_devices": 4,
+  "router_top_k": 3,
+  "router_hidden_dim": 256,
+  "router_temperature": 1.0,
+  "router_balance_loss": 0.001,
+  "residual_scale": 1.0
+}

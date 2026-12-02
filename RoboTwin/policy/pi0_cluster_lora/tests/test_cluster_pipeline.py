@@ -39,6 +39,24 @@ class ClusterPipelineTests(unittest.TestCase):
             '8': 2300, '24': 1200, '3': 3200, '6': 1300,
             '9': 1300, '31': 1100, '23': 2500})
 
+    def test_vector_top8_supplement_keeps_legacy_bank_compatible(self):
+        supplemental = read_settings(HERE / 'config_vector_top8_missing.json')
+        self.assertEqual(supplemental['clusters'], [21, 27])
+        self.assertEqual(supplemental['batch_size'], 8)
+        self.assertEqual(supplemental['cluster_train_steps'], {'21': 1495, '27': 1113})
+        self.assertEqual(build_config(21, supplemental, HERE / 'runs/_test').num_train_steps, 1495)
+        with self.assertRaisesRegex(ValueError, 'absent from this training configuration'):
+            build_config(8, supplemental, HERE / 'runs/_test')
+
+    def test_ten_task_top8_batch32_config(self):
+        settings = read_settings(HERE / 'config_ten_top8_b32.json')
+        self.assertEqual(settings['clusters'], [4, 23, 25, 8, 3, 6, 31, 19])
+        self.assertEqual(settings['batch_size'], 32)
+        self.assertEqual(settings['cluster_train_steps'], {
+            '4': 1037, '23': 497, '25': 239, '8': 460,
+            '3': 637, '6': 252, '31': 221, '19': 472,
+        })
+
     def test_build_config_uses_independent_repo_and_checkpoint(self):
         import flax.nnx as nnx
         cfg = build_config(8, self.settings, HERE / 'runs/_test')

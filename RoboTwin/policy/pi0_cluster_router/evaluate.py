@@ -9,7 +9,8 @@ import random
 import sys
 from time import monotonic
 
-from common import CLUSTERS, HERE, JOINT_REPO, ROBOTWIN, TASKS, latest_checkpoint, load_module, setup, write_json
+from common import (HERE, ROBOTWIN, SUPPORTED_TASKS, latest_checkpoint, load_module,
+                    read_settings, setup, write_json)
 
 
 class SeedSearchLimit(BaseException):
@@ -18,7 +19,9 @@ class SeedSearchLimit(BaseException):
 
 def run(task, run_dir, episodes, seed, checkpoint_step=None, video=True,
         restart_incomplete=False, execute_steps=10, diffusion_steps=10):
-    settings = json.loads((run_dir / "run_config.json").read_text())
+    settings = read_settings(run_dir / "run_config.json")
+    if task not in settings["tasks"]:
+        raise ValueError(f"Task {task!r} was not part of this routed model's training configuration")
     setup(settings)
     checkpoint = latest_checkpoint(run_dir, checkpoint_step)
     destination = run_dir / "evaluations" / task / f"step_{checkpoint.name}_seed_{seed}_n{episodes}"
@@ -130,13 +133,13 @@ def run(task, run_dir, episodes, seed, checkpoint_step=None, video=True,
         "checkpoint": str(checkpoint),
         "requested_episodes": episodes,
         "seed": seed,
-        "normalization_asset": JOINT_REPO,
+        "normalization_asset": settings["joint_repo"],
         "instruction_type": instruction_type,
         "execute_steps": execute_steps,
         "diffusion_steps": diffusion_steps,
         "action_horizon": settings["action_horizon"],
         "control": "absolute world EE, xyz+wxyz+gripper, 16D",
-        "clusters": list(CLUSTERS),
+        "clusters": list(settings["clusters"]),
         "router_top_k": settings["router_top_k"],
         "fast_no_video_render": not video,
         "protocol": "native RoboTwin eval_policy, expert-solvable test seeds starting at 100000*(1+seed)",
@@ -179,7 +182,7 @@ def run(task, run_dir, episodes, seed, checkpoint_step=None, video=True,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--task", choices=TASKS, required=True)
+    parser.add_argument("--task", choices=SUPPORTED_TASKS, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--episodes", type=int, default=100)
     parser.add_argument("--seed", type=int, default=0)

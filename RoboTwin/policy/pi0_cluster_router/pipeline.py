@@ -1,4 +1,4 @@
-"""Prepare, train, and evaluate the seven-expert Top-3 LoRA router."""
+"""Prepare, train, and evaluate a configured Top-K cluster-LoRA router."""
 
 import argparse
 from datetime import datetime
@@ -10,7 +10,8 @@ import re
 import subprocess
 import sys
 
-from common import HERE, PI0, ROBOTWIN, TASKS, latest_checkpoint, read_settings, setup, write_json
+from common import (HERE, PI0, ROBOTWIN, SUPPORTED_TASKS, latest_checkpoint,
+                    read_settings, setup, write_json)
 
 
 def invoke(script, arguments, log_dir, *, cpu=False, evaluation=False):
@@ -45,7 +46,7 @@ def invoke(script, arguments, log_dir, *, cpu=False, evaluation=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Top-3 MLP router over seven cluster LoRAs")
+    parser = argparse.ArgumentParser(description="Top-K MLP router over configured cluster LoRAs")
     parser.add_argument("stage", choices=("prepare", "train", "eval"))
     parser.add_argument("--run-name", default="cluster7_top3_router_v1")
     parser.add_argument("--config", type=Path, default=HERE / "config.json")
@@ -55,7 +56,11 @@ def main():
     parser.add_argument("--save-interval", type=int)
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--peak-lr", type=float)
-    parser.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
+    parser.add_argument("--fsdp-devices", type=int)
+    parser.add_argument("--keep-period", type=int)
+    parser.add_argument("--pretrained-params", type=Path)
+    parser.add_argument("--tasks", nargs="+", choices=SUPPORTED_TASKS,
+                        help="Evaluation tasks; defaults to every task in the saved training config")
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--eval-seed", type=int, default=0)
     parser.add_argument("--checkpoint-step", type=int)
@@ -69,7 +74,7 @@ def main():
         parser.error("run-name must be a simple name")
     if not re.fullmatch(r"\d+(,\d+)*", args.gpu):
         parser.error("gpu must look like 0 or 0,1")
-    if len(set(args.tasks)) != len(args.tasks):
+    if args.tasks is not None and len(set(args.tasks)) != len(args.tasks):
         parser.error("Each evaluation task may only be listed once")
     if min(args.eval_episodes, args.execute_steps, args.diffusion_steps) < 1 or args.eval_seed < 0:
         parser.error("evaluation counts/steps must be positive and eval-seed nonnegative")
@@ -81,15 +86,23 @@ def main():
         settings = read_settings(config_path)
     else:
         settings = read_settings(args.config)
+    if args.tasks is None:
+        args.tasks = list(settings["tasks"])
+    elif not set(args.tasks).issubset(settings["tasks"]):
+        parser.error("Evaluation tasks must be present in the saved training configuration")
     for key, value in (("batch_size", args.batch_size),
                        ("num_train_steps", args.train_steps),
                        ("save_interval", args.save_interval),
                        ("num_workers", args.num_workers),
-                       ("peak_lr", args.peak_lr)):
+                       ("peak_lr", args.peak_lr),
+                       ("fsdp_devices", args.fsdp_devices),
+                       ("keep_period", args.keep_period)):
         if value is not None:
             if value < 0 or (key != "num_workers" and value == 0):
                 parser.error(f"invalid {key}")
             settings[key] = value
+    if args.pretrained_params is not None:
+        settings["pretrained_params"] = str(args.pretrained_params.expanduser().resolve())
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
     setup(settings)
     if args.stage == "prepare":
@@ -157,6 +170,8 @@ def main():
     gpu_count = len(args.gpu.split(","))
     if settings["batch_size"] % gpu_count:
         parser.error("global batch size must be divisible by visible GPU count")
+    if settings["fsdp_devices"] > gpu_count or gpu_count % settings["fsdp_devices"]:
+        parser.error("fsdp-devices must be no greater than and divide the visible GPU count")
     run_dir.mkdir(parents=True, exist_ok=True)
     lock = (run_dir / ".run.lock").open("a")
     try:

@@ -1,4 +1,4 @@
-"""Prepare and sequentially train seven independent cluster LoRA experts."""
+"""Prepare and sequentially train configured independent cluster LoRA experts."""
 
 import argparse
 from datetime import datetime
@@ -11,8 +11,8 @@ import re
 import subprocess
 import sys
 
-from common import (CLUSTERS, HERE, PI0, ROBOTWIN, latest_checkpoint, parse_cluster_steps,
-                    read_settings, setup, write_json)
+from common import (HERE, PI0, ROBOTWIN, SUPPORTED_CLUSTERS, latest_checkpoint,
+                    parse_cluster_steps, read_settings, setup, write_json)
 
 
 def invoke(script, arguments, log_dir, *, cpu=False):
@@ -50,11 +50,11 @@ def invoke(script, arguments, log_dir, *, cpu=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Seven independent π0 LoRA experts from clustered EE windows')
+    parser = argparse.ArgumentParser(description='Independent π0 LoRA experts from clustered EE windows')
     parser.add_argument('stage', choices=['prepare', 'check', 'train'])
     parser.add_argument('--run-name', default='cluster7_lora_v1')
     parser.add_argument('--config', type=Path, default=HERE / 'config.json')
-    parser.add_argument('--clusters', nargs='+', type=int, choices=CLUSTERS, default=list(CLUSTERS))
+    parser.add_argument('--clusters', nargs='+', type=int, choices=SUPPORTED_CLUSTERS)
     parser.add_argument('--gpu', default=os.environ.get('CUDA_VISIBLE_DEVICES', '0'))
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--epochs', type=float,
@@ -76,9 +76,13 @@ def main():
         parser.error('run-name must be a simple name, not a path')
     if not re.fullmatch(r'\d+(,\d+)*', args.gpu) or len(set(args.gpu.split(','))) != len(args.gpu.split(',')):
         parser.error('Select distinct GPU indices, for example --gpu 0,1,2,3')
+    settings = read_settings(args.config)
+    if args.clusters is None:
+        args.clusters = list(settings['clusters'])
+    elif not set(args.clusters).issubset(settings['clusters']):
+        parser.error(f'--clusters must be selected from config clusters {settings["clusters"]}')
     if len(set(args.clusters)) != len(args.clusters):
         parser.error('clusters must be unique')
-    settings = read_settings(args.config)
     for key, value in [('batch_size', args.batch_size), ('save_interval', args.save_interval),
                        ('fsdp_devices', args.fsdp_devices), ('num_workers', args.num_workers)]:
         if value is not None:
@@ -106,7 +110,7 @@ def main():
     if args.epochs is not None:
         if args.epochs <= 0 or args.train_steps is not None or args.cluster_step:
             parser.error('--epochs must be positive and cannot be combined with --train-steps/--cluster-step')
-        for cluster in CLUSTERS:
+        for cluster in args.clusters:
             manifest_path = Path(settings['dataset_root']) / f'cluster_{cluster:02d}_pi0_ee/meta/cluster_export.json'
             try:
                 train_windows = int(json.loads(manifest_path.read_text())['train_windows'])
@@ -120,7 +124,8 @@ def main():
             parser.error('train-steps must be positive')
         for cluster in args.clusters:
             settings['cluster_train_steps'][str(cluster)] = args.train_steps
-    for cluster, steps in parse_cluster_steps(args.cluster_step, parser).items():
+    for cluster, steps in parse_cluster_steps(
+            args.cluster_step, parser, set(settings['clusters'])).items():
         settings['cluster_train_steps'][str(cluster)] = steps
     gpu_count = len(args.gpu.split(','))
     if args.stage == 'train' and (settings['batch_size'] % gpu_count
@@ -170,7 +175,7 @@ def main():
             command.append('--resume')
         invoke('train_task.py', command, log_dir)
     completed = {}
-    for cluster in CLUSTERS:
+    for cluster in settings['clusters']:
         marker = run_dir / 'status' / f'cluster_{cluster:02d}_trained.json'
         if marker.is_file():
             checkpoint = latest_checkpoint(run_dir, cluster, settings['cluster_train_steps'][str(cluster)])
@@ -178,7 +183,7 @@ def main():
     write_json(run_dir / 'training_summary.json', {
         'clusters_requested_this_invocation': args.clusters,
         'completed_checkpoints': completed,
-        'all_configured_clusters_complete': set(map(int, completed)) == set(CLUSTERS),
+        'all_configured_clusters_complete': set(map(int, completed)) == set(settings['clusters']),
         'settings': settings})
     print(f'Completed cluster LoRA training: {run_dir}', flush=True)
     lock.close()

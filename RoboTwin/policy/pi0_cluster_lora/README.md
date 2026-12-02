@@ -135,3 +135,37 @@ RoboTwin/policy/pi0_cluster_lora/runs/cluster7_lora_v1/
 ## 当前范围
 
 本适配完成数据准备和七个独立 LoRA 的训练管线。簇专家如何路由、组合，以及在五个完整任务中的仿真评测属于下一阶段；当前入口不会把七个 LoRA 合并成一个模型，也不会自动用簇编号替换语言指令。
+
+## 向量亲和度 Top-8 补充专家
+
+五任务按72维潜在向量的任务与轨迹等权 soft affinity 重排后，Top-8 为
+`8、24、31、9、6、21、27、3`。旧七簇已经覆盖其中 `8、24、31、9、6、3`，因此只需补训簇
+`21、27`；历史簇23的 checkpoint 保留，不覆盖也不删除。
+
+补训配置为 `config_vector_top8_missing.json`，沿用已验证的本地方案：batch 8、20轮、LoRA-only
+20个参数叶、peak LR `1e-5`、warmup 100、horizon 50、每500步保存。全量聚类数据中簇21有598个训练窗口，
+对应1,495步；簇27有445个训练窗口，对应1,113步。
+
+先导出缺少的两个全局簇数据：
+
+```bash
+RoboTwin/policy/pi0/.venv/bin/python -u \
+  data_clustering/scripts/extract_cluster_lerobot.py \
+  --scope global --clusters 21 27
+```
+
+然后生成各自32维归一化并训练：
+
+```bash
+bash RoboTwin/policy/pi0_cluster_lora/run.sh prepare \
+  --config RoboTwin/policy/pi0_cluster_lora/config_vector_top8_missing.json
+
+bash RoboTwin/policy/pi0_cluster_lora/run.sh train \
+  --config RoboTwin/policy/pi0_cluster_lora/config_vector_top8_missing.json \
+  --gpu 0 --batch-size 8 --epochs 20 --fsdp-devices 1 \
+  --run-name cluster21_27_lorahub_e20_b8 \
+  --pretrained-params /home/huahungy/.cache/openpi/openpi-assets/checkpoints/pi0_base/params
+```
+
+该补训使用独立运行目录，不会重复训练或覆盖原来的七个 LoRA。服务器使用仓库内基座时，将
+`--pretrained-params` 改为 `$PWD/transfer/openpi/openpi-assets/checkpoints/pi0_base/params`。

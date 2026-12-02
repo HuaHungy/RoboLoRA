@@ -261,7 +261,14 @@ def main():
     reports = []
     for k, windows in selected.items():
         reports.append(export_cluster(k, windows, output / f'cluster_{k:02d}_pi0_ee', args.source_root, provenance))
-    write(output / 'export_summary.json', dict(provenance=provenance, datasets=reports))
+    # Keep the root summary complete when clusters are exported incrementally.
+    # Individual cluster manifests remain the source of truth.
+    all_reports = []
+    for path in sorted(output.glob('cluster_*_pi0_ee/meta/cluster_export.json')):
+        manifest = read(path)
+        if manifest.get('status') == 'complete':
+            all_reports.append(manifest)
+    write(output / 'export_summary.json', dict(provenance=provenance, datasets=all_reports))
     print(f'Completed {len(reports)} datasets: {output}', flush=True)
 
 

@@ -24,16 +24,12 @@ class RouterPipelineTests(unittest.TestCase):
         cls.settings = read_settings()
 
     def test_twenty_leaves_are_ten_pairs(self):
-        module = np.load(
-            PACKAGE.parents[2] / "LoRAHub-JAX/lora_modules/place_can_basket_pi0_lora.npz",
-            allow_pickle=True)
-        try:
-            keys = [key for key in module.files if key != "__metadata__"]
-            self.assertEqual(len(keys), 20)
-            self.assertEqual(pair_count(keys), 10)
-            self.assertEqual(len({bank_key(key) for key in keys}), 20)
-        finally:
-            module.close()
+        # Keep the source checkout test independent of non-Git LoRA weights.
+        keys = [f"params/group_{group}/lora_{side}/value"
+                for group in range(10) for side in ("a", "b")]
+        self.assertEqual(len(keys), 20)
+        self.assertEqual(pair_count(keys), 10)
+        self.assertEqual(len({bank_key(key) for key in keys}), 20)
 
     def test_exact_weighted_delta_matches_expert_choice(self):
         from openpi.models import lora
@@ -100,6 +96,41 @@ class RouterPipelineTests(unittest.TestCase):
         self.assertEqual(sum(x.size for x in bank), 7 * 49_987_584)
         self.assertEqual(cfg.model.lora_router_top_k, 3)
         self.assertEqual(tuple(cfg.policy_metadata["cluster_order"]), CLUSTERS)
+
+    def test_vector_top8_baseline100_contract(self):
+        settings = read_settings(HERE / "config_vector_top8_baseline100.json")
+        cfg = build_config(settings, HERE / "runs/_test_vector_top8")
+        self.assertEqual(settings["clusters"], [8, 24, 31, 9, 6, 21, 27, 3])
+        self.assertEqual(cfg.model.lora_expert_bank_size, 8)
+        self.assertEqual(cfg.model.lora_router_top_k, 3)
+        self.assertEqual(cfg.data.repo_id, "robotwin_five_pi0_ee_subset20_seed42")
+        self.assertEqual(cfg.name, "cluster8_vector_top3_router_baseline100_pi0_ee")
+        self.assertEqual((cfg.batch_size, cfg.num_train_steps, cfg.save_interval), (4, 5000, 1000))
+        self.assertEqual(tuple(cfg.policy_metadata["cluster_order"]), tuple(settings["clusters"]))
+
+    def test_vector_top8_batch32_server_contract(self):
+        settings = read_settings(HERE / "config_vector_top8_baseline100_b32.json")
+        cfg = build_config(settings, HERE / "runs/_test_vector_top8_b32")
+        self.assertEqual(settings["clusters"], [8, 24, 31, 9, 6, 21, 27, 3])
+        self.assertEqual(cfg.data.repo_id, "robotwin_five_pi0_ee_subset20_seed42")
+        self.assertEqual((cfg.batch_size, cfg.num_train_steps), (32, 5000))
+        self.assertEqual((cfg.save_interval, cfg.keep_period, cfg.fsdp_devices), (1000, 1000, 4))
+
+    def test_ten_task_top8_batch32_contracts(self):
+        expected_tasks = (
+            "adjust_bottle", "click_alarmclock", "place_can_basket",
+            "place_container_plate", "rotate_qrcode", "handover_block",
+            "lift_pot", "open_laptop", "stack_blocks_two", "shake_bottle")
+        for size, repo in ((100, "robotwin_ten_pi0_ee_subset10_seed42"),
+                           (500, "robotwin_ten_pi0_ee_subset50_seed42")):
+            settings = read_settings(HERE / f"config_ten_top8_baseline{size}_b32_s10000.json")
+            cfg = build_config(settings, HERE / f"runs/_test_ten_{size}")
+            self.assertEqual(tuple(settings["tasks"]), expected_tasks)
+            self.assertEqual(settings["clusters"], [4, 23, 25, 8, 3, 6, 31, 19])
+            self.assertEqual(cfg.data.repo_id, repo)
+            self.assertEqual((cfg.batch_size, cfg.num_train_steps), (32, 10000))
+            self.assertEqual((cfg.save_interval, cfg.keep_period), (2000, 2000))
+            self.assertEqual(tuple(cfg.policy_metadata["training_tasks"]), expected_tasks)
 
     def test_topk_forward_and_dense_gradient(self):
         from openpi.models.pi0 import topk_router_weights

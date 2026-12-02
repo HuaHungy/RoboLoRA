@@ -1,6 +1,8 @@
 {
   "tasks": ["adjust_bottle", "click_alarmclock", "place_can_basket", "place_container_plate", "rotate_qrcode"],
   "clusters": [8, 24, 3, 6, 9, 31, 23],
+  "joint_repo": "robotwin_five_pi0_ee",
+  "config_name": "cluster7_top3_router_pi0_ee",
   "dataset_root": "../../../data_clustering/data/lerobot",
   "pretrained_params": "/home/huahungy/.cache/openpi/openpi-assets/checkpoints/pi0_base/params",
   "cluster_training_summary": "../pi0_cluster_lora/runs/cluster7_lorahub_e20_b8/training_summary.json",

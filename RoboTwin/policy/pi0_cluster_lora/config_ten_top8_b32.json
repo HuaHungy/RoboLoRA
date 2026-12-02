@@ -1,0 +1,27 @@
+{
+  "clusters": [4, 23, 25, 8, 3, 6, 31, 19],
+  "dataset_root": "../../../data_clustering/data/cluster_exports/lambda003_calibrated5_k32_global",
+  "pretrained_params": "../../../transfer/openpi/openpi-assets/checkpoints/pi0_base/params",
+  "assets_root": "assets",
+  "batch_size": 32,
+  "cluster_train_steps": {
+    "4": 1037,
+    "23": 497,
+    "25": 239,
+    "8": 460,
+    "3": 637,
+    "6": 252,
+    "31": 221,
+    "19": 472
+  },
+  "save_interval": 100,
+  "keep_period": null,
+  "fsdp_devices": 4,
+  "num_workers": 2,
+  "seed": 42,
+  "peak_lr": 0.00001,
+  "warmup_steps": 25,
+  "action_horizon": 50,
+  "log_interval": 25,
+  "target_epochs": 20
+}

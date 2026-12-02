@@ -16,7 +16,7 @@ def main():
     setup(settings)
     from joint_data import install_joint_dataset
     from pi0_ee_five.train_compat import install_train_state_compat
-    install_joint_dataset()
+    install_joint_dataset(settings["joint_repo"])
     install_train_state_compat()
 
     import jax
@@ -24,10 +24,10 @@ def main():
         raise RuntimeError("JAX GPU is unavailable; refusing routed pi0 training on CPU")
     logging.basicConfig(level=logging.INFO)
     cfg = build_config(settings, args.run_dir, args.resume)
-    if not (cfg.assets_dirs / "robotwin_five_pi0_ee/norm_stats.json").is_file():
+    if not (cfg.assets_dirs / settings["joint_repo"] / "norm_stats.json").is_file():
         raise FileNotFoundError("Missing joint five-task normalization; run prepare first")
     print(
-        f"Top-{settings['router_top_k']} router: experts=7, groups=10, "
+        f"Top-{settings['router_top_k']} router: experts={len(settings['clusters'])}, groups=10, "
         f"batch={cfg.batch_size}, steps={cfg.num_train_steps}, "
         "trainable=router+residual-LoRA, frozen=base+historical-bank",
         flush=True,

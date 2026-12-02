@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
-from common import CLUSTERS, build_config, read_settings, repo_id, setup, write_json
+from common import SUPPORTED_CLUSTERS, build_config, read_settings, repo_id, setup, write_json
 
 
 def jsonl(path):
@@ -151,12 +151,14 @@ def prepare_cluster(cluster, settings, check_loader=True):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--settings', type=Path, required=True)
-    parser.add_argument('--clusters', nargs='+', type=int, choices=CLUSTERS, required=True)
+    parser.add_argument('--clusters', nargs='+', type=int, choices=SUPPORTED_CLUSTERS, required=True)
     parser.add_argument('--skip-loader-check', action='store_true')
     args = parser.parse_args()
     if len(set(args.clusters)) != len(args.clusters):
         parser.error('clusters must be unique')
     settings = read_settings(args.settings)
+    if not set(args.clusters).issubset(settings['clusters']):
+        parser.error(f'--clusters must be selected from config clusters {settings["clusters"]}')
     reports = [prepare_cluster(k, settings, not args.skip_loader_check) for k in args.clusters]
     write_json(Path(settings['assets_root']) / 'reports/preparation_summary.json',
                {'training_started': False, 'clusters': reports})

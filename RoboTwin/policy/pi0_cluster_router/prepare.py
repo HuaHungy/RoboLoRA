@@ -1,4 +1,4 @@
-"""Extract seven trained cluster LoRAs, build the routed bank, and stage assets."""
+"""Extract configured cluster LoRAs, build the routed bank, and stage assets."""
 
 import argparse
 import gc
@@ -10,7 +10,7 @@ import sys
 
 import numpy as np
 
-from common import CLUSTERS, CONFIG_NAME, HERE, JOINT_REPO, build_config, read_settings, setup, write_json
+from common import HERE, build_config, read_settings, setup, write_json
 
 
 def bank_key(source_key):
@@ -35,34 +35,65 @@ def pair_count(keys):
     return len(a_keys)
 
 
+def reusable_module(path, checkpoint, cluster):
+    """Reuse a portable LoRA only when its checkpoint provenance and contract match."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    try:
+        with np.load(path, allow_pickle=True) as module:
+            keys = [key for key in module.files if key != "__metadata__"]
+            if len(keys) != 20 or pair_count(keys) != 10 or "__metadata__" not in module.files:
+                return False
+            metadata = json.loads(str(module["__metadata__"][0]))
+        return (Path(metadata.get("checkpoint_dir", "")).resolve() == Path(checkpoint).resolve()
+                and metadata.get("task_name") == f"cluster_{cluster:02d}"
+                and metadata.get("num_lora_params") == 20)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        return False
+
+
 def extract_modules(settings):
     repo_root = HERE.parents[2]
     sys.path.insert(0, str(repo_root / "LoRAHub-JAX"))
     from vla_lorahub.checkpoint_utils import extract_lora_from_checkpoint
 
-    summary_path = Path(settings["cluster_training_summary"])
-    summary = json.loads(summary_path.read_text())
-    if not summary.get("all_configured_clusters_complete"):
-        raise ValueError(f"Cluster training is not complete: {summary_path}")
-    checkpoints = summary.get("completed_checkpoints", {})
-    if set(map(int, checkpoints)) != set(CLUSTERS):
-        raise ValueError("Training summary does not contain exactly the seven configured clusters")
+    required = set(settings["clusters"])
+    checkpoints = {}
+    for value in settings["cluster_training_summaries"]:
+        summary_path = Path(value)
+        summary = json.loads(summary_path.read_text())
+        if not summary.get("all_configured_clusters_complete"):
+            raise ValueError(f"Cluster training is not complete: {summary_path}")
+        for cluster, checkpoint in summary.get("completed_checkpoints", {}).items():
+            cluster = int(cluster)
+            if cluster not in required:
+                continue
+            if str(cluster) in checkpoints and checkpoints[str(cluster)] != checkpoint:
+                raise ValueError(f"Conflicting checkpoints for cluster {cluster}")
+            checkpoints[str(cluster)] = checkpoint
+    if set(map(int, checkpoints)) != required:
+        missing = sorted(required - set(map(int, checkpoints)))
+        raise ValueError(f"Training summaries are missing configured clusters: {missing}")
 
     module_dir = repo_root / "LoRAHub-JAX/lora_modules/clusters"
     module_dir.mkdir(parents=True, exist_ok=True)
     module_paths = []
-    for cluster in CLUSTERS:
+    for cluster in settings["clusters"]:
         checkpoint = Path(checkpoints[str(cluster)])
         if not (checkpoint / "_CHECKPOINT_METADATA").is_file():
             raise FileNotFoundError(f"Incomplete cluster checkpoint: {checkpoint}")
         output = module_dir / f"cluster_{cluster:02d}_pi0_ee_lora.npz"
-        extracted = extract_lora_from_checkpoint(
-            str(checkpoint), str(output), task_name=f"cluster_{cluster:02d}")
-        if len(extracted) != 20 or pair_count(extracted) != 10:
-            raise ValueError(f"Cluster {cluster:02d} is not a 20-leaf/10-pair LoRA")
+        if reusable_module(output, checkpoint, cluster):
+            print(f"Cluster {cluster:02d}: verified and reused {output}", flush=True)
+        else:
+            extracted = extract_lora_from_checkpoint(
+                str(checkpoint), str(output), task_name=f"cluster_{cluster:02d}")
+            if len(extracted) != 20 or pair_count(extracted) != 10:
+                raise ValueError(f"Cluster {cluster:02d} is not a 20-leaf/10-pair LoRA")
+            del extracted
+            gc.collect()
         module_paths.append(output)
-        del extracted
-        gc.collect()
     return module_paths, checkpoints
 
 
@@ -71,7 +102,7 @@ def build_bank(module_paths, settings, checkpoints):
     try:
         key_sets = [{key for key in module.files if key != "__metadata__"} for module in modules]
         if any(keys != key_sets[0] for keys in key_sets[1:]):
-            raise ValueError("The seven LoRA modules do not share identical parameter keys")
+            raise ValueError("The LoRA modules do not share identical parameter keys")
         if len(key_sets[0]) != 20 or pair_count(key_sets[0]) != 10:
             raise ValueError("Expert modules must contain exactly 10 A/B pairs")
         bank = {}
@@ -97,8 +128,8 @@ def build_bank(module_paths, settings, checkpoints):
                 digest.update(chunk)
         metadata = {
             "format": "pi0_topk_routed_lora_bank_v1",
-            "cluster_order": list(CLUSTERS),
-            "num_experts": len(CLUSTERS),
+            "cluster_order": list(settings["clusters"]),
+            "num_experts": len(settings["clusters"]),
             "source_leaves_per_expert": 20,
             "source_ab_pairs_per_expert": 10,
             "transformer_blocks_per_leaf": 18,
@@ -121,14 +152,47 @@ def build_bank(module_paths, settings, checkpoints):
 
 def stage_assets(settings):
     source = Path(settings["source_joint_assets"])
-    destination = Path(settings["assets_root"]) / CONFIG_NAME / JOINT_REPO
+    destination = (Path(settings["assets_root"]) / settings["config_name"]
+                   / settings["joint_repo"])
     if not (source / "norm_stats.json").is_file():
-        raise FileNotFoundError(f"Missing five-task normalization assets: {source}")
+        raise FileNotFoundError(f"Missing joint-task normalization assets: {source}")
     destination.mkdir(parents=True, exist_ok=True)
     for name in ("norm_stats.json", "provenance.json"):
         if (source / name).is_file():
             shutil.copy2(source / name, destination / name)
     return destination
+
+
+def validate_reusable_bank(settings):
+    """Reject stale, truncated, or differently ordered packaged expert banks."""
+    bank_path = Path(settings["bank_path"])
+    metadata_path = Path(settings["bank_metadata"])
+    if not bank_path.is_file() or not metadata_path.is_file():
+        raise FileNotFoundError("Reusable bank or its metadata is missing")
+    metadata = json.loads(metadata_path.read_text())
+    expected = {
+        "format": "pi0_topk_routed_lora_bank_v1",
+        "cluster_order": list(settings["clusters"]),
+        "num_experts": len(settings["clusters"]),
+        "source_leaves_per_expert": 20,
+        "source_ab_pairs_per_expert": 10,
+        "router_groups": 10,
+        "top_k": settings["router_top_k"],
+        "bytes": bank_path.stat().st_size,
+    }
+    mismatches = {
+        key: (metadata.get(key), value)
+        for key, value in expected.items() if metadata.get(key) != value
+    }
+    if mismatches:
+        raise ValueError(f"Reusable bank metadata does not match this run: {mismatches}")
+    digest = hashlib.sha256()
+    with bank_path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != metadata.get("sha256"):
+        raise ValueError("Reusable bank SHA256 differs from its metadata")
+    return metadata
 
 
 def main():
@@ -139,9 +203,7 @@ def main():
     settings = read_settings(args.settings)
     setup(settings)
     if args.reuse_bank:
-        if not Path(settings["bank_path"]).is_file() or not Path(settings["bank_metadata"]).is_file():
-            parser.error("--reuse-bank requested but bank artifacts are missing")
-        metadata = json.loads(Path(settings["bank_metadata"]).read_text())
+        metadata = validate_reusable_bank(settings)
     else:
         module_paths, checkpoints = extract_modules(settings)
         metadata = build_bank(module_paths, settings, checkpoints)
@@ -149,14 +211,14 @@ def main():
 
     # Ensure configured shapes and frozen/trainable scopes are valid before GPU use.
     cfg = build_config(settings, HERE / "runs/_prepare_only")
-    if cfg.assets_dirs / JOINT_REPO != assets:
+    if cfg.assets_dirs / settings["joint_repo"] != assets:
         raise RuntimeError("Normalization assets were staged under the wrong config directory")
     report = {
         "status": "ready",
         "bank_path": settings["bank_path"],
         "bank_sha256": metadata["sha256"],
         "bank_bytes": metadata["bytes"],
-        "cluster_order": list(CLUSTERS),
+        "cluster_order": list(settings["clusters"]),
         "top_k": settings["router_top_k"],
         "router_groups": 10,
         "joint_assets": str(assets),

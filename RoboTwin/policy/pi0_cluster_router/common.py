@@ -4,13 +4,19 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
 PI0 = HERE.parent / "pi0"
 ROBOTWIN = HERE.parents[1]
-TASKS = ("adjust_bottle", "click_alarmclock", "place_can_basket",
-         "place_container_plate", "rotate_qrcode")
+SUPPORTED_TASKS = (
+    "adjust_bottle", "click_alarmclock", "place_can_basket",
+    "place_container_plate", "rotate_qrcode", "handover_block",
+    "lift_pot", "open_laptop", "stack_blocks_two", "shake_bottle",
+)
+# Backwards-compatible default used by the original five-task configs/tests.
+TASKS = SUPPORTED_TASKS[:5]
 CLUSTERS = (8, 24, 3, 6, 9, 31, 23)
 JOINT_REPO = "robotwin_five_pi0_ee"
 CONFIG_NAME = "cluster7_top3_router_pi0_ee"
@@ -19,19 +25,40 @@ CONFIG_NAME = "cluster7_top3_router_pi0_ee"
 def read_settings(path=None):
     path = Path(path or HERE / "config.json").resolve()
     settings = json.loads(path.read_text())
+    settings.setdefault("joint_repo", JOINT_REPO)
+    settings.setdefault("config_name", CONFIG_NAME)
     for key in ("dataset_root", "pretrained_params", "cluster_training_summary",
                 "bank_path", "bank_metadata", "source_joint_assets", "assets_root"):
-        settings[key] = str((path.parent / Path(settings[key]).expanduser()).resolve())
-    if tuple(settings["tasks"]) != TASKS or tuple(settings["clusters"]) != CLUSTERS:
-        raise ValueError("Task or cluster order changed; it is part of the router-bank contract")
+        if key in settings:
+            settings[key] = str((path.parent / Path(settings[key]).expanduser()).resolve())
+    if "cluster_training_summaries" in settings:
+        settings["cluster_training_summaries"] = [
+            str((path.parent / Path(value).expanduser()).resolve())
+            for value in settings["cluster_training_summaries"]]
+    elif "cluster_training_summary" in settings:
+        settings["cluster_training_summaries"] = [settings["cluster_training_summary"]]
+    else:
+        raise ValueError("A cluster training summary or summary list is required")
+    clusters = settings.get("clusters")
+    tasks = settings.get("tasks")
+    if (not isinstance(tasks, list) or not tasks or len(set(tasks)) != len(tasks)
+            or any(task not in SUPPORTED_TASKS for task in tasks)
+            or not isinstance(clusters, list) or not clusters
+            or len(set(clusters)) != len(clusters)
+            or any(not isinstance(cluster, int) or not 0 <= cluster < 32 for cluster in clusters)):
+        raise ValueError("Tasks must be unique supported tasks and clusters must be unique IDs in [0,31]")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", settings["config_name"]):
+        raise ValueError("config_name must be a simple name")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", settings["joint_repo"]):
+        raise ValueError("joint_repo must be a simple LeRobot repo name")
     for key in ("batch_size", "num_train_steps", "save_interval", "action_horizon",
                 "router_top_k", "router_hidden_dim", "fsdp_devices"):
         if not isinstance(settings[key], int) or settings[key] <= 0:
             raise ValueError(f"{key} must be a positive integer")
-    if settings["router_top_k"] > len(CLUSTERS):
-        raise ValueError("router_top_k cannot exceed the seven-expert bank")
+    if settings["router_top_k"] > len(clusters):
+        raise ValueError("router_top_k cannot exceed the configured expert bank")
     if settings["action_horizon"] != 50:
-        raise ValueError("The five-task EE datasets use 50-step action chunks")
+        raise ValueError("The RoboTwin EE datasets use 50-step action chunks")
     if settings["num_workers"] < 0 or settings["warmup_steps"] < 0:
         raise ValueError("num_workers and warmup_steps must be nonnegative")
     return settings
@@ -60,7 +87,7 @@ def build_config(settings, run_dir, resume=False):
         paligemma_variant="gemma_2b_lora",
         action_expert_variant="gemma_300m_lora",
         action_horizon=settings["action_horizon"],
-        lora_expert_bank_size=len(CLUSTERS),
+        lora_expert_bank_size=len(settings["clusters"]),
         lora_router_top_k=settings["router_top_k"],
         lora_router_hidden_dim=settings["router_hidden_dim"],
         lora_router_temperature=settings["router_temperature"],
@@ -91,12 +118,12 @@ def build_config(settings, run_dir, resume=False):
     )
     steps = settings["num_train_steps"]
     return RouterTrainConfig(
-        name=CONFIG_NAME,
+        name=settings["config_name"],
         exp_name="model",
         project_name="robotwin_pi0_cluster_router",
         model=model,
         data=LeRobotRoboTwinEEDataConfig(
-            repo_id=JOINT_REPO, base_config=DataConfig(local_files_only=True)),
+            repo_id=settings["joint_repo"], base_config=DataConfig(local_files_only=True)),
         freeze_filter=freeze,
         ema_decay=None,
         batch_size=settings["batch_size"],
@@ -119,8 +146,8 @@ def build_config(settings, run_dir, resume=False):
         resume=resume,
         policy_metadata={
             "action_representation": "absolute_world_ee_xyz_wxyz_gripper",
-            "training_tasks": list(TASKS),
-            "cluster_order": list(CLUSTERS),
+            "training_tasks": list(settings["tasks"]),
+            "cluster_order": list(settings["clusters"]),
             "router_groups": 10,
             "router_top_k": settings["router_top_k"],
             "history_branch": "frozen_exact_weighted_delta",
@@ -145,8 +172,10 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def latest_checkpoint(run_dir, step=None):
-    root = Path(run_dir) / "checkpoints" / CONFIG_NAME / "model"
+def latest_checkpoint(run_dir, step=None, settings=None):
+    run_dir = Path(run_dir)
+    settings = settings or read_settings(run_dir / "run_config.json")
+    root = run_dir / "checkpoints" / settings["config_name"] / "model"
     candidates = [root / str(step)] if step is not None else sorted(
         (path for path in root.glob("*") if path.is_dir() and path.name.isdigit()),
         key=lambda path: int(path.name), reverse=True)
@@ -154,6 +183,6 @@ def latest_checkpoint(run_dir, step=None):
         if ((path / "_CHECKPOINT_METADATA").is_file()
                 and (path / "params").is_dir()
                 and (path / "train_state").is_dir()
-                and (path / "assets" / JOINT_REPO / "norm_stats.json").is_file()):
+                and (path / "assets" / settings["joint_repo"] / "norm_stats.json").is_file()):
             return path
     raise FileNotFoundError(f"No committed routed checkpoint under {root}")

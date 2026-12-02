@@ -10,12 +10,15 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROBOTWIN = HERE.parents[1]
 PI0 = HERE.parent / 'pi0'
+# The historical bank remains the default configuration.  Additional clusters
+# can use their own config without invalidating old run_config.json files.
 CLUSTERS = (8, 24, 3, 6, 9, 31, 23)
+SUPPORTED_CLUSTERS = tuple(range(32))
 
 
 def repo_id(cluster):
     cluster = int(cluster)
-    if cluster not in CLUSTERS:
+    if cluster not in SUPPORTED_CLUSTERS:
         raise ValueError(f'Unsupported cluster: {cluster}')
     return f'cluster_{cluster:02d}_pi0_ee'
 
@@ -29,10 +32,13 @@ def read_settings(path=None):
     settings = json.loads(path.read_text())
     for key in ('dataset_root', 'pretrained_params', 'assets_root'):
         settings[key] = str((path.parent / Path(settings[key]).expanduser()).resolve())
-    if tuple(settings.get('clusters', ())) != CLUSTERS:
-        raise ValueError(f'clusters must be exactly {CLUSTERS} in relevance order')
+    clusters = settings.get('clusters')
+    if (not isinstance(clusters, list) or not clusters
+            or any(not isinstance(cluster, int) or cluster not in SUPPORTED_CLUSTERS for cluster in clusters)
+            or len(set(clusters)) != len(clusters)):
+        raise ValueError('clusters must be unique integer IDs in [0,31]')
     steps = settings.get('cluster_train_steps')
-    if not isinstance(steps, dict) or set(steps) != {str(k) for k in CLUSTERS}:
+    if not isinstance(steps, dict) or set(steps) != {str(k) for k in clusters}:
         raise ValueError('cluster_train_steps must define every configured cluster exactly once')
     for key in ('batch_size', 'save_interval', 'action_horizon', 'log_interval'):
         if not isinstance(settings.get(key), int) or settings[key] <= 0:
@@ -69,6 +75,8 @@ def setup(settings):
 
 def build_config(cluster, settings, run_dir, resume=False):
     cluster = int(cluster)
+    if cluster not in settings['clusters']:
+        raise ValueError(f'Cluster {cluster} is absent from this training configuration')
     setup(settings)
     import flax.nnx as nnx
     from openpi.models.pi0 import Pi0Config
@@ -139,13 +147,13 @@ def latest_checkpoint(run_dir, cluster, step=None):
     raise FileNotFoundError(f'No committed cluster checkpoint under {root}')
 
 
-def parse_cluster_steps(values, parser):
+def parse_cluster_steps(values, parser, allowed=SUPPORTED_CLUSTERS):
     result = {}
     for value in values or ():
         if not re.fullmatch(r'\d+=\d+', value):
             parser.error('--cluster-step must use CLUSTER=STEPS, for example 8=2300')
         cluster, steps = map(int, value.split('='))
-        if cluster not in CLUSTERS or steps <= 0 or cluster in result:
+        if cluster not in allowed or steps <= 0 or cluster in result:
             parser.error(f'Invalid or duplicate --cluster-step: {value}')
         result[cluster] = steps
     return result

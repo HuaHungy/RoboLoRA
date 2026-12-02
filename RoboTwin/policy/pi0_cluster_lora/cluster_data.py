@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from common import CLUSTERS, repo_id
+from common import SUPPORTED_CLUSTERS, repo_id
 from openpi.training.lerobot_compat import LeRobotDataset as BaseReader, _ListColumnView
 
 
@@ -65,7 +65,7 @@ def install_cluster_dataset(split='train'):
         return
 
     original = data_loader.create_dataset
-    allowed = {repo_id(cluster) for cluster in CLUSTERS}
+    allowed = {repo_id(cluster) for cluster in SUPPORTED_CLUSTERS}
 
     def create_dataset(data_config, model_config):
         if data_config.repo_id not in allowed:
@@ -73,7 +73,8 @@ def install_cluster_dataset(split='train'):
         meta = LeRobotDatasetMetadata(data_config.repo_id)
         root = meta.root
         manifest = json.loads((root / 'meta/cluster_export.json').read_text())
-        if (manifest.get('status') != 'complete' or manifest.get('specification', {}).get('cluster_id') not in CLUSTERS
+        if (manifest.get('status') != 'complete'
+                or manifest.get('specification', {}).get('cluster_id') not in SUPPORTED_CLUSTERS
                 or manifest.get('specification', {}).get('scope') != 'global'):
             raise ValueError(f'Not a completed global cluster export: {root}')
         starts = jsonl(root / 'meta/sample_starts.jsonl')
