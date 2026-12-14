@@ -29,10 +29,13 @@ def main():
     print(
         f"Top-{settings['router_top_k']} router: experts={len(settings['clusters'])}, groups=10, "
         f"batch={cfg.batch_size}, steps={cfg.num_train_steps}, "
-        "trainable=router+residual-LoRA, frozen=base+historical-bank",
+        f"training_mode={cfg.policy_metadata.get('history_branch', 'legacy')}",
         flush=True,
     )
     trainer = load_module("pi0_cluster_router_upstream_train", PI0 / "scripts/train.py")
+    if settings.get("experiment"):
+        from pi0_cluster_router.experiments.training import install
+        install(trainer, args.run_dir)
     from pi0_ee_five.train_loop import main as train
     train(trainer, cfg)
     checkpoint = latest_checkpoint(args.run_dir, cfg.num_train_steps)

@@ -207,6 +207,8 @@ def main():
     else:
         module_paths, checkpoints = extract_modules(settings)
         metadata = build_bank(module_paths, settings, checkpoints)
+    if settings.get('experiment_bank_sha256') and metadata['sha256'] != settings['experiment_bank_sha256']:
+        raise ValueError('Expert bank differs from the one pinned when creating this experiment')
     assets = stage_assets(settings)
 
     # Ensure configured shapes and frozen/trainable scopes are valid before GPU use.

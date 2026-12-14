@@ -76,6 +76,9 @@ def setup(settings):
 
 def build_config(settings, run_dir, resume=False):
     setup(settings)
+    if settings.get("experiment"):
+        from pi0_cluster_router.experiments.config import build_experiment_config
+        return build_experiment_config(settings, run_dir, resume)
     import flax.nnx as nnx
     from openpi.models.pi0 import Pi0Config
     from openpi.shared.nnx_utils import PathRegex
@@ -172,7 +175,7 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def latest_checkpoint(run_dir, step=None, settings=None):
+def latest_checkpoint(run_dir, step=None, settings=None, *, require_train_state=True):
     run_dir = Path(run_dir)
     settings = settings or read_settings(run_dir / "run_config.json")
     root = run_dir / "checkpoints" / settings["config_name"] / "model"
@@ -182,7 +185,7 @@ def latest_checkpoint(run_dir, step=None, settings=None):
     for path in candidates:
         if ((path / "_CHECKPOINT_METADATA").is_file()
                 and (path / "params").is_dir()
-                and (path / "train_state").is_dir()
+                and (not require_train_state or (path / "train_state").is_dir())
                 and (path / "assets" / settings["joint_repo"] / "norm_stats.json").is_file()):
             return path
     raise FileNotFoundError(f"No committed routed checkpoint under {root}")

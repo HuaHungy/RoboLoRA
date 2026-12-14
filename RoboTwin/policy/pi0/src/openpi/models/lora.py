@@ -36,6 +36,7 @@ class LoRAConfig:
     expert_top_k: int = 0
     # Initial scale of the trainable residual branch.
     residual_scale: float = 1.0
+    residual_enabled: bool = True
 
     @property
     def scaling_value(self) -> float:
@@ -60,8 +61,9 @@ class Einsum(nn.Module):
             shape_a, shape_b = list(self.shape), list(self.shape)
             shape_a[config.axes[1]] = config.rank
             shape_b[config.axes[0]] = config.rank
-            self.w_a = self.param("lora_a", config.init_fn, shape_a)
-            self.w_b = self.param("lora_b", config.init_b_fn or config.init_fn, shape_b)
+            if not config.expert_bank_size or config.residual_enabled:
+                self.w_a = self.param("lora_a", config.init_fn, shape_a)
+                self.w_b = self.param("lora_b", config.init_b_fn or config.init_fn, shape_b)
             if config.expert_bank_size:
                 self.bank_a = self.param(
                     "lora_bank_a", nn.initializers.zeros,
@@ -75,7 +77,7 @@ class Einsum(nn.Module):
                     "lora_residual_scale",
                     nn.initializers.constant(config.residual_scale),
                     (),
-                )
+                ) if config.residual_enabled else 0.0
 
     @nn.compact
     def __call__(self, eqn: str, x, routing_weights=None):
@@ -84,10 +86,11 @@ class Einsum(nn.Module):
 
         if config := self.lora_config:
             eqn_a, eqn_b = self._make_lora_eqns(eqn)
-            lora = jnp.einsum(eqn_a, x, self.w_a.astype(dtype))
-            lora = jnp.einsum(eqn_b, lora, self.w_b.astype(dtype))
-            residual_scale = self.residual_scale if config.expert_bank_size else 1.0
-            result = result + lora * config.scaling_value * jnp.asarray(residual_scale, dtype=dtype)
+            if not config.expert_bank_size or config.residual_enabled:
+                lora = jnp.einsum(eqn_a, x, self.w_a.astype(dtype))
+                lora = jnp.einsum(eqn_b, lora, self.w_b.astype(dtype))
+                residual_scale = self.residual_scale if config.expert_bank_size else 1.0
+                result = result + lora * config.scaling_value * jnp.asarray(residual_scale, dtype=dtype)
             if config.expert_bank_size:
                 weights = _routing_weights(
                     routing_weights, x.shape[0], config.expert_bank_size, dtype)
@@ -151,7 +154,7 @@ class FeedForward(nn.Module):
         )
         self.w_gating_lora = None
         self.w_linear_lora = None
-        if self.lora_config:
+        if self.lora_config and (not self.lora_config.expert_bank_size or self.lora_config.residual_enabled):
             # Setup LoRA parameters.
             # TODO: follow up with a simplified init_fn api.
             self.w_gating_lora = (
@@ -164,29 +167,29 @@ class FeedForward(nn.Module):
                 self.param("linear_lora_b", self.lora_config.init_b_fn or self.lora_config.init_fn,
                            (self.lora_config.rank, self.features)),
             )
-            if self.lora_config.expert_bank_size:
-                n = self.lora_config.expert_bank_size
-                r = self.lora_config.rank
-                self.w_gating_bank = (
-                    self.param("gating_einsum_lora_bank_a", nn.initializers.zeros,
-                               (n, 2, self.features, r)),
-                    self.param("gating_einsum_lora_bank_b", nn.initializers.zeros,
-                               (n, 2, r, self.hidden_dim)),
-                )
-                self.w_linear_bank = (
-                    self.param("linear_lora_bank_a", nn.initializers.zeros,
-                               (n, self.hidden_dim, r)),
-                    self.param("linear_lora_bank_b", nn.initializers.zeros,
-                               (n, r, self.features)),
-                )
-                self.gating_residual_scale = self.param(
-                    "gating_einsum_lora_residual_scale",
-                    nn.initializers.constant(self.lora_config.residual_scale), (),
-                )
-                self.linear_residual_scale = self.param(
-                    "linear_lora_residual_scale",
-                    nn.initializers.constant(self.lora_config.residual_scale), (),
-                )
+        if self.lora_config and self.lora_config.expert_bank_size:
+            n = self.lora_config.expert_bank_size
+            r = self.lora_config.rank
+            self.w_gating_bank = (
+                self.param("gating_einsum_lora_bank_a", nn.initializers.zeros,
+                           (n, 2, self.features, r)),
+                self.param("gating_einsum_lora_bank_b", nn.initializers.zeros,
+                           (n, 2, r, self.hidden_dim)),
+            )
+            self.w_linear_bank = (
+                self.param("linear_lora_bank_a", nn.initializers.zeros,
+                           (n, self.hidden_dim, r)),
+                self.param("linear_lora_bank_b", nn.initializers.zeros,
+                           (n, r, self.features)),
+            )
+            self.gating_residual_scale = self.param(
+                "gating_einsum_lora_residual_scale",
+                nn.initializers.constant(self.lora_config.residual_scale), (),
+            ) if self.lora_config.residual_enabled else 0.0
+            self.linear_residual_scale = self.param(
+                "linear_lora_residual_scale",
+                nn.initializers.constant(self.lora_config.residual_scale), (),
+            ) if self.lora_config.residual_enabled else 0.0
 
     @nn.compact
     def __call__(self, x, routing_weights=None):
@@ -231,12 +234,12 @@ class FeedForward(nn.Module):
              bank_weights: tuple[at.Array, at.Array] | None = None,
              routing_weights=None, residual_scale=None) -> at.Array:
         base = jnp.dot(x, w.astype(x.dtype))
-        if lora_weights is None:
-            return base
-        residual = jnp.dot(jnp.dot(x, lora_weights[0].astype(x.dtype)), lora_weights[1].astype(x.dtype))
-        if residual_scale is not None:
-            residual = residual * residual_scale.astype(x.dtype)
-        result = base + residual
+        result = base
+        if lora_weights is not None:
+            residual = jnp.dot(jnp.dot(x, lora_weights[0].astype(x.dtype)), lora_weights[1].astype(x.dtype))
+            if residual_scale is not None:
+                residual = residual * jnp.asarray(residual_scale, dtype=x.dtype)
+            result = base + residual
         if bank_weights is not None:
             weights = _routing_weights(
                 routing_weights, x.shape[0], bank_weights[0].shape[0], x.dtype)

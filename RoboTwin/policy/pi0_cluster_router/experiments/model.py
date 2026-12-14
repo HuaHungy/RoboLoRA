@@ -1,0 +1,141 @@
+"""Experiment-only flow-matching objective and routing telemetry."""
+
+import dataclasses
+import flax.nnx as nnx
+import flax.traverse_util
+import jax
+import jax.numpy as jnp
+
+from openpi.models import model as model_lib
+from openpi.models.pi0 import Pi0, Pi0Config, make_attn_mask, topk_router_weights
+from .losses import routing_statistics, pairwise_penalty
+
+
+@dataclasses.dataclass(frozen=True)
+class Options:
+    variant: str = "A"
+    train_bank: bool = False
+    entropy_weight: float = 0.0
+    grouped_balance: bool = False
+    pairwise_weight: float = 0.0
+    pairwise_threshold: float = 0.8
+    regularization_warmup: int = 500
+    lora_lr_scale: float = 1.0
+
+    def __post_init__(self):
+        if self.variant not in "ABCDE" or len(self.variant) != 1:
+            raise ValueError("variant must be A/B/C/D/E")
+        if (
+            min(self.entropy_weight, self.pairwise_weight, self.regularization_warmup)
+            < 0
+        ):
+            raise ValueError("Regularization coefficients/warmup must be nonnegative")
+        if self.pairwise_weight and not self.train_bank:
+            raise ValueError("A pairwise expert loss has no effect on a frozen bank")
+        if not -1 < self.pairwise_threshold < 1 or not 0 < self.lora_lr_scale <= 1:
+            raise ValueError("Invalid threshold or learning-rate scale")
+
+
+@dataclasses.dataclass(frozen=True)
+class ExperimentPi0Config(Pi0Config):
+    options: Options = Options()
+
+    def create(self, rng):
+        return ExperimentPi0(self, nnx.Rngs(rng))
+
+
+class ExperimentPi0(Pi0):
+    def __init__(self, config, rngs):
+        super().__init__(config, rngs)
+        self.experiment_options = config.options
+
+    def routing_logits(self, prefix_tokens, prefix_mask):
+        mask = prefix_mask.astype(jnp.float32)[..., None]
+        feature = jnp.sum(prefix_tokens.astype(jnp.float32) * mask, axis=1)
+        feature /= jnp.maximum(jnp.sum(mask, axis=1), 1)
+        logits = self.lora_router_out(jax.nn.gelu(self.lora_router_in(feature)))
+        return (
+            logits.reshape(feature.shape[0], 10, self.lora_expert_bank_size)
+            / self.lora_router_temperature
+        )
+
+    def compute_loss_with_metrics(
+        self, rng, observation, actions, *, train=False, step=0
+    ):
+        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
+        observation = model_lib.preprocess_observation(
+            preprocess_rng, observation, train=train
+        )
+        noise = jax.random.normal(noise_rng, actions.shape)
+        time = jax.random.beta(time_rng, 1.5, 1, actions.shape[:-2]) * 0.999 + 0.001
+        x_t = time[..., None, None] * noise + (1 - time[..., None, None]) * actions
+        u_t = noise - actions
+        prefix_tokens, prefix_mask, prefix_ar = self.embed_prefix(observation)
+        logits = self.routing_logits(prefix_tokens, prefix_mask)
+        weights = topk_router_weights(logits, self.lora_router_top_k)
+        suffix_tokens, suffix_mask, suffix_ar = self.embed_suffix(
+            observation, x_t, time
+        )
+        mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
+        ar = jnp.concatenate([prefix_ar, suffix_ar], axis=0)
+        (_, suffix_out), _ = self.PaliGemma.llm(
+            [prefix_tokens, suffix_tokens],
+            positions=jnp.cumsum(mask, axis=1) - 1,
+            mask=make_attn_mask(mask, ar),
+            router_weights=weights,
+        )
+        v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+        fm = jnp.mean(jnp.square(v_t - u_t))
+        soft, entropy, grouped_balance, importance, hits = routing_statistics(
+            logits, self.lora_router_top_k
+        )
+        options = self.experiment_options
+        if options.grouped_balance:
+            balance = grouped_balance
+        else:
+            legacy_importance = jnp.mean(weights, axis=(0, 1))
+            balance = self.lora_expert_bank_size * jnp.sum(legacy_importance**2) - 1
+        pair, cosine = jnp.asarray(0.0), jnp.asarray(0.0)
+        if options.pairwise_weight:
+            params = flax.traverse_util.flatten_dict(
+                nnx.state(self.PaliGemma.llm, nnx.Param).to_pure_dict(), sep="/"
+            )
+            values = [
+                pairwise_penalty(
+                    params[key], params[key[:-1] + "b"], options.pairwise_threshold
+                )
+                for key in sorted(params)
+                if key.endswith("lora_bank_a")
+            ]
+            if len(values) != 10:
+                raise ValueError(f"Expected 10 bank A/B groups, found {len(values)}")
+            pair = jnp.mean(jnp.stack([x[0] for x in values]))
+            cosine = jnp.mean(jnp.stack([x[1] for x in values]))
+        ramp = jnp.minimum(
+            (jnp.asarray(step) + 1) / max(options.regularization_warmup, 1), 1.0
+        )
+        entropy_loss = jnp.mean(entropy)
+        aux = self.lora_router_balance_loss * balance + ramp * (
+            options.entropy_weight * entropy_loss + options.pairwise_weight * pair
+        )
+        metrics = {
+            "fm_loss": fm,
+            "aux_loss": aux,
+            "entropy_loss": entropy_loss,
+            "balance_loss": balance,
+            "pairwise_loss": pair,
+            "pairwise_cosine": cosine,
+            "regularization_ramp": ramp,
+            "routing_max_share": jnp.max(importance),
+            "routing_entropy_min": jnp.min(jnp.mean(entropy, axis=0)),
+        }
+        for g in range(10):
+            metrics[f"route_entropy_g{g}"] = jnp.mean(entropy[:, g])
+            for k in range(self.lora_expert_bank_size):
+                metrics[f"route_mass_g{g}_e{k}"] = jnp.mean(weights[:, g, k])
+                metrics[f"route_hit_g{g}_e{k}"] = hits[g, k]
+        return fm + aux, metrics
+
+    def compute_loss(self, rng, observation, actions, *, train=False):
+        loss, _ = self.compute_loss_with_metrics(rng, observation, actions, train=train)
+        return jnp.broadcast_to(loss, actions.shape[:-1])

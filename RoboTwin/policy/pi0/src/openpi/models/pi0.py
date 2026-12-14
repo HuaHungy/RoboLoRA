@@ -92,6 +92,8 @@ class Pi0Config(_model.BaseModelConfig):
     lora_router_temperature: float = 1.0
     lora_router_balance_loss: float = 1e-3
     lora_residual_scale: float = 1.0
+    # Opt-in ablation; True preserves all historical parameter trees.
+    lora_residual_enabled: bool = True
 
     @property
     @override
@@ -170,6 +172,7 @@ class Pi0(_model.BaseModel):
                         expert_bank_size=config.lora_expert_bank_size,
                         expert_top_k=config.lora_router_top_k,
                         residual_scale=config.lora_residual_scale,
+                        residual_enabled=config.lora_residual_enabled,
                     )
                     for name, lora_config in gemma_config.lora_configs.items()
                 }
