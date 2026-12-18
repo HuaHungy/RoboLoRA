@@ -143,6 +143,27 @@ class RouterPipelineTests(unittest.TestCase):
             topk_router_weights(value, 3) * logits))(logits)
         self.assertTrue(np.isfinite(np.asarray(gradient)).all())
 
+    def test_matching_teacher_uses_exact_prompt_and_ignores_unknown(self):
+        from pi0_cluster_router.experiments.matching import prompt_targets, teacher_cross_entropy
+
+        prompts = jnp.asarray([[1, 2, 0], [9, 9, 0]], dtype=jnp.int32)
+        masks = prompts != 0
+        target_tokens = jnp.asarray([[1, 2, 0], [3, 4, 0]], dtype=jnp.int32)
+        target_masks = target_tokens != 0
+        targets, confidence, valid = prompt_targets(
+            prompts,
+            masks,
+            target_tokens,
+            target_masks,
+            jnp.asarray([2, 1]),
+            jnp.asarray([0.5, 1.0]),
+        )
+        np.testing.assert_array_equal(np.asarray(targets), [2, -1])
+        np.testing.assert_allclose(np.asarray(confidence), [0.5, 0.0])
+        np.testing.assert_array_equal(np.asarray(valid), [True, False])
+        loss = teacher_cross_entropy(jnp.zeros((2, 10, 3)), targets, confidence)
+        self.assertAlmostEqual(float(loss), 0.5 * np.log(3), places=5)
+
     def test_deploy_uses_routed_config_and_joint_normalization(self):
         from pi0_cluster_router.deploy_policy import RoutedEEPolicy
 

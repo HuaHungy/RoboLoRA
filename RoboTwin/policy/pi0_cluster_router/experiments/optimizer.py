@@ -24,8 +24,8 @@ class GroupedAdamW:
     clip_gradient_norm: float = 1.0
 
     def create(self, lr, weight_decay_mask=None):
-        if not 0 < self.lora_lr_scale <= 1:
-            raise ValueError("lora_lr_scale must be in (0,1]")
+        if not 0 < self.lora_lr_scale:
+            raise ValueError("lora_lr_scale must be positive")
 
         def adam(schedule):
             return optax.adamw(

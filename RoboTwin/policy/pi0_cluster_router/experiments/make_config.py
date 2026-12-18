@@ -1,18 +1,122 @@
-"""Generate an independent, portable-on-this-server A–E run configuration."""
+"""Generate portable router-ablation configurations.
+
+The historical A--E names are kept unchanged. New names are deliberately
+explicit so their checkpoints cannot be confused with an earlier run:
+``C_LR2``, ``D_LR1``, ``E_LR1``, ``F8`` and ``F32``.
+"""
 
 import argparse
+import csv
 import json
 from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parents[1]
+REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
-from common import read_settings, write_json
+from common import read_settings, setup, write_json
+
+
+VARIANTS = ("A", "B", "C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32")
+TRAIN_BANK = {"B", "D", "E", "D_LR1", "E_LR1", "F8", "F32"}
+REGULARIZED = {"C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32"}
+PAIRWISE = {"E", "E_LR1", "F8", "F32"}
+MATCHING = {"F8", "F32"}
+DEFAULT_RANKING = (
+    HERE / "experiments/ten_task_cluster_ranking.csv"
+)
+
+
+def _episode_prompts(settings):
+    """Read exact prompts and their canonical benchmark for each episode."""
+    root = Path(settings["dataset_root"]) / settings["joint_repo"] / "meta"
+    # LeRobot stores the per-episode language prompt in episodes.jsonl;
+    # tasks.jsonl only contains the canonical task table.
+    tasks_path = root / "episodes.jsonl"
+    source_path = root / "source_episodes.jsonl"
+    if not tasks_path.is_file() or not source_path.is_file():
+        raise FileNotFoundError(
+            "Matching variants require meta/episodes.jsonl and meta/source_episodes.jsonl "
+            f"under {root}"
+        )
+    prompts = {}
+    for line in tasks_path.read_text().splitlines():
+        row = json.loads(line)
+        values = row.get("tasks", [])
+        if not values:
+            raise ValueError(f"Episode {row.get('episode_index')} has no language prompt")
+        prompts[int(row["episode_index"])] = str(values[0])
+    canonical = {}
+    for line in source_path.read_text().splitlines():
+        row = json.loads(line)
+        canonical[int(row["episode_index"])] = str(row["task"])
+    if set(prompts) != set(canonical):
+        raise ValueError("episodes.jsonl and source_episodes.jsonl episode indexes differ")
+    return [(prompts[index], canonical[index]) for index in sorted(prompts)]
+
+
+def _matching_tables(settings, clusters, ranking_path):
+    """Build prompt-token -> expert teacher rows from the affinity ranking."""
+    if not ranking_path.is_file():
+        raise FileNotFoundError(f"Missing per-task affinity ranking: {ranking_path}")
+    ranking = {}
+    with ranking_path.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            task = row["task"]
+            cluster = int(row["cluster_id"])
+            if cluster not in clusters:
+                continue
+            score = float(row["vector_affinity_score"])
+            ranking.setdefault(task, []).append((int(row["rank"]), cluster, score))
+    choices = {}
+    for task, rows in ranking.items():
+        rows.sort(key=lambda item: item[0])
+        selected = rows[0]
+        max_score = max(score for _, _, score in rows)
+        choices[task] = (selected[1], selected[2] / max(max_score, 1e-12))
+    missing = sorted(set(settings["tasks"]) - set(choices))
+    if missing:
+        raise ValueError(f"Affinity ranking has no configured expert for tasks: {missing}")
+
+    # Old A--E config generation never imports the tokenizer. Matching runs
+    # already require OPENPI_DATA_HOME to contain the PaliGemma tokenizer.
+    from openpi.models.tokenizer import PaligemmaTokenizer
+
+    tokenizer = PaligemmaTokenizer(max_len=48)
+    cluster_to_expert = {cluster: index for index, cluster in enumerate(clusters)}
+    rows = {}
+    for prompt, task in _episode_prompts(settings):
+        cluster, confidence = choices[task]
+        tokens, mask = tokenizer.tokenize(prompt)
+        key = (tuple(int(value) for value in tokens), tuple(bool(value) for value in mask))
+        rows[key] = {
+            "tokens": list(key[0]),
+            "mask": list(key[1]),
+            "expert": cluster_to_expert[cluster],
+            "confidence": float(confidence),
+        }
+    values = list(rows.values())
+    return {
+        "matching_enabled": True,
+        "matching_prompt_token_ids": [row["tokens"] for row in values],
+        "matching_prompt_token_mask": [row["mask"] for row in values],
+        "matching_prompt_expert_indices": [row["expert"] for row in values],
+        "matching_prompt_confidences": [row["confidence"] for row in values],
+        "matching_bias_max": 0.6931471805599453,
+        "matching_bias_decay_steps": 2000,
+        "matching_loss_weight": 1e-3,
+        "matching_task_to_cluster": {
+            task: choices[task][0] for task in sorted(choices) if task in settings["tasks"]
+        },
+        "matching_scope": "configured_expert_bank",
+        "matching_ranking": str(ranking_path),
+        "matching_prompt_rows": len(values),
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=list("ABCDE"), required=True)
+    parser.add_argument("--variant", choices=VARIANTS, required=True)
     parser.add_argument(
         "--base-config",
         type=Path,
@@ -22,15 +126,42 @@ def main():
     parser.add_argument("--pretrained-params", type=Path)
     parser.add_argument("--bank-path", type=Path)
     parser.add_argument("--bank-metadata", type=Path)
+    parser.add_argument(
+        "--cluster-training-summary",
+        type=Path,
+        help="Optional all-cluster training_summary.json used when prepare builds a bank",
+    )
+    parser.add_argument("--matching-ranking", type=Path, default=DEFAULT_RANKING)
     parser.add_argument("--entropy-weight", type=float, default=1e-3)
     parser.add_argument("--pairwise-weight", type=float, default=1e-3)
     parser.add_argument("--lora-lr-scale", type=float)
     args = parser.parse_args()
+
     settings = read_settings(args.base_config)
     if settings["joint_repo"] != "robotwin_ten_pi0_ee_subset10_seed42":
-        raise ValueError("First ablations require the ten-task 100-trajectory dataset")
-    train_bank = args.variant in "BDE"
-    regularized = args.variant in "CDE"
+        raise ValueError("These ablations require the ten-task 100-trajectory dataset")
+    for key in ("pretrained_params", "bank_path", "bank_metadata"):
+        value = getattr(args, key)
+        if value is not None:
+            settings[key] = str(value.expanduser().resolve())
+    if args.cluster_training_summary is not None:
+        settings["cluster_training_summaries"] = [
+            str(args.cluster_training_summary.expanduser().resolve())
+        ]
+    if args.matching_ranking is not None:
+        args.matching_ranking = args.matching_ranking.expanduser().resolve()
+    setup(settings)
+
+    # F32 is generated from the supplied 32-expert bank metadata, preserving
+    # its expert order. F8 keeps the checked-in eight-expert order.
+    metadata = json.loads(Path(settings["bank_metadata"]).read_text())
+    if args.variant == "F32":
+        if len(metadata.get("cluster_order", [])) != 32:
+            raise ValueError("F32 requires bank metadata with exactly 32 experts")
+        settings["clusters"] = list(metadata["cluster_order"])
+    elif args.variant == "F8" and len(metadata.get("cluster_order", [])) != 8:
+        raise ValueError("F8 requires bank metadata with exactly 8 experts")
+
     settings.update(
         config_name=f"router_ablation_{args.variant}_ten100",
         batch_size=32,
@@ -42,29 +173,28 @@ def main():
         warmup_steps=500,
         seed=42,
     )
-    for key in ("pretrained_params", "bank_path", "bank_metadata"):
-        value = getattr(args, key)
-        if value is not None:
-            settings[key] = str(value.expanduser().resolve())
-    settings["experiment"] = {
+    experiment = {
         "variant": args.variant,
-        "train_bank": train_bank,
-        "entropy_weight": args.entropy_weight if regularized else 0.0,
-        "grouped_balance": regularized,
-        "pairwise_weight": args.pairwise_weight if args.variant == "E" else 0.0,
+        "train_bank": args.variant in TRAIN_BANK,
+        "entropy_weight": args.entropy_weight if args.variant in REGULARIZED else 0.0,
+        "grouped_balance": args.variant in REGULARIZED,
+        "pairwise_weight": args.pairwise_weight if args.variant in PAIRWISE else 0.0,
         "pairwise_threshold": 0.8,
         "regularization_warmup": 500,
         "lora_lr_scale": args.lora_lr_scale
         if args.lora_lr_scale is not None
-        else (0.5 if train_bank else 1.0),
+        else ({"C_LR2": 2.0, "D_LR1": 1.0, "E_LR1": 1.0}.get(
+            args.variant, 0.5 if args.variant in {"B", "D", "E"} else 1.0
+        )),
+        "matching_enabled": False,
     }
-    metadata = json.loads(Path(settings["bank_metadata"]).read_text())
+    if args.variant in MATCHING:
+        experiment.update(_matching_tables(settings, list(settings["clusters"]), args.matching_ranking))
+    settings["experiment"] = experiment
     if metadata["cluster_order"] != settings["clusters"]:
         raise ValueError("Bank cluster order differs from configuration")
     settings["experiment_bank_sha256"] = metadata["sha256"]
-    from common import setup
 
-    setup(settings)
     from pi0_cluster_router.experiments.config import build_experiment_config
 
     build_experiment_config(settings, HERE / "runs/_config_check")

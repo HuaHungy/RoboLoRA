@@ -9,6 +9,7 @@ import jax.numpy as jnp
 from openpi.models import model as model_lib
 from openpi.models.pi0 import Pi0, Pi0Config, make_attn_mask, topk_router_weights
 from .losses import routing_statistics, pairwise_penalty
+from .matching import add_teacher_bias, prompt_targets, teacher_cross_entropy, teacher_ramp
 
 
 @dataclasses.dataclass(frozen=True)
@@ -21,10 +22,23 @@ class Options:
     pairwise_threshold: float = 0.8
     regularization_warmup: int = 500
     lora_lr_scale: float = 1.0
+    matching_enabled: bool = False
+    matching_prompt_token_ids: tuple = ()
+    matching_prompt_token_mask: tuple = ()
+    matching_prompt_expert_indices: tuple = ()
+    matching_prompt_confidences: tuple = ()
+    matching_bias_max: float = 0.6931471805599453
+    matching_bias_decay_steps: int = 2000
+    matching_loss_weight: float = 1e-3
+    matching_task_to_cluster: dict = dataclasses.field(default_factory=dict)
+    matching_scope: str = ""
+    matching_ranking: str = ""
+    matching_prompt_rows: int = 0
 
     def __post_init__(self):
-        if self.variant not in "ABCDE" or len(self.variant) != 1:
-            raise ValueError("variant must be A/B/C/D/E")
+        valid_variants = {"A", "B", "C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32"}
+        if self.variant not in valid_variants:
+            raise ValueError(f"variant must be one of {sorted(valid_variants)}")
         if (
             min(self.entropy_weight, self.pairwise_weight, self.regularization_warmup)
             < 0
@@ -32,8 +46,21 @@ class Options:
             raise ValueError("Regularization coefficients/warmup must be nonnegative")
         if self.pairwise_weight and not self.train_bank:
             raise ValueError("A pairwise expert loss has no effect on a frozen bank")
-        if not -1 < self.pairwise_threshold < 1 or not 0 < self.lora_lr_scale <= 1:
+        if not -1 < self.pairwise_threshold < 1 or not 0 < self.lora_lr_scale:
             raise ValueError("Invalid threshold or learning-rate scale")
+        if self.matching_enabled:
+            sizes = {
+                len(self.matching_prompt_token_ids),
+                len(self.matching_prompt_token_mask),
+                len(self.matching_prompt_expert_indices),
+                len(self.matching_prompt_confidences),
+            }
+            if sizes != {next(iter(sizes))} or not sizes or next(iter(sizes)) == 0:
+                raise ValueError("Matching prompt tables must have the same non-zero length")
+            if self.matching_bias_decay_steps < 0 or self.matching_bias_max < 0:
+                raise ValueError("Matching bias settings must be nonnegative")
+            if self.matching_loss_weight < 0:
+                raise ValueError("Matching loss weight must be nonnegative")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -72,7 +99,42 @@ class ExperimentPi0(Pi0):
         u_t = noise - actions
         prefix_tokens, prefix_mask, prefix_ar = self.embed_prefix(observation)
         logits = self.routing_logits(prefix_tokens, prefix_mask)
-        weights = topk_router_weights(logits, self.lora_router_top_k)
+        options = self.experiment_options
+        matching_loss = jnp.asarray(0.0)
+        matching_valid_fraction = jnp.asarray(0.0)
+        matching_bias = jnp.asarray(0.0)
+        if options.matching_enabled and observation.tokenized_prompt is not None:
+            targets, confidence, valid = prompt_targets(
+                observation.tokenized_prompt,
+                observation.tokenized_prompt_mask,
+                options.matching_prompt_token_ids,
+                options.matching_prompt_token_mask,
+                options.matching_prompt_expert_indices,
+                options.matching_prompt_confidences,
+            )
+            matching_valid_fraction = jnp.mean(valid.astype(jnp.float32))
+            if train:
+                guided_logits = add_teacher_bias(
+                    logits,
+                    targets,
+                    confidence,
+                    step,
+                    options.matching_bias_decay_steps,
+                    options.matching_bias_max,
+                )
+                matching_bias = options.matching_bias_max * teacher_ramp(
+                    step, options.matching_bias_decay_steps
+                )
+                matching_loss = (
+                    options.matching_loss_weight
+                    * teacher_ramp(step, options.matching_bias_decay_steps)
+                    * teacher_cross_entropy(logits, targets, confidence)
+                )
+            else:
+                guided_logits = logits
+        else:
+            guided_logits = logits
+        weights = topk_router_weights(guided_logits, self.lora_router_top_k)
         suffix_tokens, suffix_mask, suffix_ar = self.embed_suffix(
             observation, x_t, time
         )
@@ -87,9 +149,8 @@ class ExperimentPi0(Pi0):
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
         fm = jnp.mean(jnp.square(v_t - u_t))
         soft, entropy, grouped_balance, importance, hits = routing_statistics(
-            logits, self.lora_router_top_k
+            guided_logits, self.lora_router_top_k
         )
-        options = self.experiment_options
         if options.grouped_balance:
             balance = grouped_balance
         else:
@@ -117,7 +178,7 @@ class ExperimentPi0(Pi0):
         entropy_loss = jnp.mean(entropy)
         aux = self.lora_router_balance_loss * balance + ramp * (
             options.entropy_weight * entropy_loss + options.pairwise_weight * pair
-        )
+        ) + matching_loss
         metrics = {
             "fm_loss": fm,
             "aux_loss": aux,
@@ -128,6 +189,9 @@ class ExperimentPi0(Pi0):
             "regularization_ramp": ramp,
             "routing_max_share": jnp.max(importance),
             "routing_entropy_min": jnp.min(jnp.mean(entropy, axis=0)),
+            "matching_loss": matching_loss,
+            "matching_valid_fraction": matching_valid_fraction,
+            "matching_bias": matching_bias,
         }
         for g in range(10):
             metrics[f"route_entropy_g{g}"] = jnp.mean(entropy[:, g])
