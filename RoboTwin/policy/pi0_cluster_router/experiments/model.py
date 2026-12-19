@@ -1,15 +1,22 @@
 """Experiment-only flow-matching objective and routing telemetry."""
 
 import dataclasses
-import flax.nnx as nnx
+import math
+
 import flax.traverse_util
 import jax
 import jax.numpy as jnp
-
+from flax import nnx
 from openpi.models import model as model_lib
 from openpi.models.pi0 import Pi0, Pi0Config, make_attn_mask, topk_router_weights
-from .losses import routing_statistics, pairwise_penalty
-from .matching import add_teacher_bias, prompt_targets, teacher_cross_entropy, teacher_ramp
+
+from .losses import pairwise_penalty, routing_statistics
+from .matching import (
+    add_teacher_bias,
+    prompt_targets,
+    teacher_cross_entropy,
+    teacher_ramp,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -30,13 +37,47 @@ class Options:
     matching_bias_max: float = 0.6931471805599453
     matching_bias_decay_steps: int = 2000
     matching_loss_weight: float = 1e-3
-    matching_task_to_cluster: dict = dataclasses.field(default_factory=dict)
+    # Provenance only; it does not participate in the compiled model graph.
+    matching_task_to_cluster: dict = dataclasses.field(
+        default_factory=dict, compare=False, hash=False
+    )
     matching_scope: str = ""
     matching_ranking: str = ""
     matching_prompt_rows: int = 0
 
     def __post_init__(self):
-        valid_variants = {"A", "B", "C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32"}
+        # JSON turns tuples into lists. Keep the static teacher table immutable
+        # and hashable when a config is restored on a different machine.
+        for name in ("matching_prompt_token_ids", "matching_prompt_token_mask"):
+            object.__setattr__(
+                self, name, tuple(tuple(row) for row in getattr(self, name))
+            )
+        for name in ("matching_prompt_expert_indices", "matching_prompt_confidences"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+        if not all(
+            math.isfinite(value)
+            for value in (
+                self.entropy_weight,
+                self.pairwise_weight,
+                self.pairwise_threshold,
+                self.lora_lr_scale,
+                self.matching_bias_max,
+                self.matching_loss_weight,
+            )
+        ):
+            raise ValueError("Experiment coefficients must be finite")
+        valid_variants = {
+            "A",
+            "B",
+            "C",
+            "D",
+            "E",
+            "C_LR2",
+            "D_LR1",
+            "E_LR1",
+            "F8",
+            "F32",
+        }
         if self.variant not in valid_variants:
             raise ValueError(f"variant must be one of {sorted(valid_variants)}")
         if (
@@ -55,8 +96,39 @@ class Options:
                 len(self.matching_prompt_expert_indices),
                 len(self.matching_prompt_confidences),
             }
-            if sizes != {next(iter(sizes))} or not sizes or next(iter(sizes)) == 0:
-                raise ValueError("Matching prompt tables must have the same non-zero length")
+            if len(sizes) != 1 or 0 in sizes:
+                raise ValueError(
+                    "Matching prompt tables must have the same non-zero length"
+                )
+            widths = {
+                len(row)
+                for row in self.matching_prompt_token_ids
+                + self.matching_prompt_token_mask
+            }
+            if len(widths) != 1 or 0 in widths:
+                raise ValueError("Matching token/mask rows must have one nonzero width")
+            if any(
+                not isinstance(i, int) or i < 0
+                for i in self.matching_prompt_expert_indices
+            ):
+                raise ValueError("Teacher expert indices must be nonnegative integers")
+            if any(
+                not math.isfinite(c) or not 0 <= c <= 1
+                for c in self.matching_prompt_confidences
+            ):
+                raise ValueError("Teacher confidences must lie in [0, 1]")
+            seen = {}
+            for ids, mask, expert in zip(
+                self.matching_prompt_token_ids,
+                self.matching_prompt_token_mask,
+                self.matching_prompt_expert_indices,
+            ):
+                key = (ids, mask)
+                if key in seen and seen[key] != expert:
+                    raise ValueError(
+                        "Conflicting teacher labels for the same tokenized prompt"
+                    )
+                seen[key] = expert
             if self.matching_bias_decay_steps < 0 or self.matching_bias_max < 0:
                 raise ValueError("Matching bias settings must be nonnegative")
             if self.matching_loss_weight < 0:
@@ -73,6 +145,18 @@ class ExperimentPi0Config(Pi0Config):
 
 class ExperimentPi0(Pi0):
     def __init__(self, config, rngs):
+        if config.options.matching_enabled:
+            if (
+                max(config.options.matching_prompt_expert_indices)
+                >= config.lora_expert_bank_size
+            ):
+                raise ValueError(
+                    "Teacher expert index exceeds the configured bank size"
+                )
+            if len(config.options.matching_prompt_token_ids[0]) != config.max_token_len:
+                raise ValueError(
+                    "Teacher token length differs from the model tokenizer"
+                )
         super().__init__(config, rngs)
         self.experiment_options = config.options
 
@@ -148,7 +232,7 @@ class ExperimentPi0(Pi0):
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
         fm = jnp.mean(jnp.square(v_t - u_t))
-        soft, entropy, grouped_balance, importance, hits = routing_statistics(
+        _soft, entropy, grouped_balance, importance, hits = routing_statistics(
             guided_logits, self.lora_router_top_k
         )
         if options.grouped_balance:
@@ -176,9 +260,12 @@ class ExperimentPi0(Pi0):
             (jnp.asarray(step) + 1) / max(options.regularization_warmup, 1), 1.0
         )
         entropy_loss = jnp.mean(entropy)
-        aux = self.lora_router_balance_loss * balance + ramp * (
-            options.entropy_weight * entropy_loss + options.pairwise_weight * pair
-        ) + matching_loss
+        aux = (
+            self.lora_router_balance_loss * balance
+            + ramp
+            * (options.entropy_weight * entropy_loss + options.pairwise_weight * pair)
+            + matching_loss
+        )
         metrics = {
             "fm_loss": fm,
             "aux_loss": aux,

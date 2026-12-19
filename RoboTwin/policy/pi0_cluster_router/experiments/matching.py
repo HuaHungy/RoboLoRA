@@ -10,7 +10,9 @@ import jax
 import jax.numpy as jnp
 
 
-def prompt_targets(prompt, prompt_mask, target_tokens, target_masks, expert_indices, confidences):
+def prompt_targets(
+    prompt, prompt_mask, target_tokens, target_masks, expert_indices, confidences
+):
     """Return ``(expert_index, confidence, valid)`` for each prompt in a batch.
 
     ``target_tokens`` and ``target_masks`` are fixed-size rows serialized in the
@@ -44,13 +46,15 @@ def prompt_targets(prompt, prompt_mask, target_tokens, target_masks, expert_indi
 
 def teacher_ramp(step, decay_steps):
     """One-to-zero linear ramp used to make the teacher an early guide."""
-    return 1.0 - jnp.minimum(jnp.asarray(step, dtype=jnp.float32) / max(decay_steps, 1), 1.0)
+    if decay_steps <= 0:
+        return jnp.asarray(0.0, dtype=jnp.float32)
+    return 1.0 - jnp.clip(jnp.asarray(step, dtype=jnp.float32) / decay_steps, 0.0, 1.0)
 
 
 def add_teacher_bias(logits, targets, confidences, step, decay_steps, max_bias):
     """Bias the matching expert in every router group during early training."""
     expert_count = logits.shape[-1]
-    valid = targets >= 0
+    valid = (targets >= 0) & (targets < expert_count)
     safe_targets = jnp.clip(targets, 0, expert_count - 1)
     one_hot = jax.nn.one_hot(safe_targets, expert_count, dtype=logits.dtype)
     one_hot = one_hot * valid[:, None].astype(logits.dtype)
@@ -66,7 +70,7 @@ def teacher_cross_entropy(logits, targets, confidences):
     """Cross-entropy for the task teacher, returning zero when no row matches."""
     expert_count = logits.shape[-1]
     safe_targets = jnp.clip(targets, 0, expert_count - 1)
-    valid = (targets >= 0).astype(logits.dtype)
+    valid = ((targets >= 0) & (targets < expert_count)).astype(logits.dtype)
     one_hot = jax.nn.one_hot(safe_targets, expert_count, dtype=logits.dtype)
     log_prob = jax.nn.log_softmax(logits, axis=-1)
     per_group = -jnp.sum(one_hot[:, None, :] * log_prob, axis=-1)

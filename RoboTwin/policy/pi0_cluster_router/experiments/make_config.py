@@ -7,31 +7,30 @@ explicit so their checkpoints cannot be confused with an earlier run:
 
 import argparse
 import csv
+import hashlib
 import json
-from pathlib import Path
+import math
 import sys
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
 REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 from common import read_settings, setup, write_json
 
-
 VARIANTS = ("A", "B", "C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32")
 TRAIN_BANK = {"B", "D", "E", "D_LR1", "E_LR1", "F8", "F32"}
 REGULARIZED = {"C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32"}
 PAIRWISE = {"E", "E_LR1", "F8", "F32"}
 MATCHING = {"F8", "F32"}
-DEFAULT_RANKING = (
-    HERE / "experiments/ten_task_cluster_ranking.csv"
-)
+DEFAULT_RANKING = HERE / "experiments/ten_task_cluster_ranking.csv"
 
 
 def _episode_prompts(settings):
     """Read exact prompts and their canonical benchmark for each episode."""
     root = Path(settings["dataset_root"]) / settings["joint_repo"] / "meta"
-    # LeRobot stores the per-episode language prompt in episodes.jsonl;
-    # tasks.jsonl only contains the canonical task table.
+    # tasks.jsonl maps numeric language IDs, not benchmark names. Canonical
+    # benchmark names come from source_episodes.jsonl.
     tasks_path = root / "episodes.jsonl"
     source_path = root / "source_episodes.jsonl"
     if not tasks_path.is_file() or not source_path.is_file():
@@ -44,14 +43,26 @@ def _episode_prompts(settings):
         row = json.loads(line)
         values = row.get("tasks", [])
         if not values:
-            raise ValueError(f"Episode {row.get('episode_index')} has no language prompt")
-        prompts[int(row["episode_index"])] = str(values[0])
+            raise ValueError(
+                f"Episode {row.get('episode_index')} has no language prompt"
+            )
+        index = int(row["episode_index"])
+        if index in prompts or len(values) != 1:
+            raise ValueError(f"Expected one prompt per unique episode: {index}")
+        prompts[index] = str(values[0])
     canonical = {}
     for line in source_path.read_text().splitlines():
         row = json.loads(line)
-        canonical[int(row["episode_index"])] = str(row["task"])
+        index = int(row["episode_index"])
+        if index in canonical:
+            raise ValueError(f"Duplicate source episode: {index}")
+        canonical[index] = str(row["task"])
     if set(prompts) != set(canonical):
-        raise ValueError("episodes.jsonl and source_episodes.jsonl episode indexes differ")
+        raise ValueError(
+            "episodes.jsonl and source_episodes.jsonl episode indexes differ"
+        )
+    if set(canonical.values()) != set(settings["tasks"]):
+        raise ValueError("Source benchmarks differ from the configured tasks")
     return [(prompts[index], canonical[index]) for index in sorted(prompts)]
 
 
@@ -67,16 +78,26 @@ def _matching_tables(settings, clusters, ranking_path):
             if cluster not in clusters:
                 continue
             score = float(row["vector_affinity_score"])
+            if not math.isfinite(score) or score < 0:
+                raise ValueError(f"Invalid affinity score for {task}/{cluster}")
             ranking.setdefault(task, []).append((int(row["rank"]), cluster, score))
     choices = {}
     for task, rows in ranking.items():
-        rows.sort(key=lambda item: item[0])
+        if len(rows) != len(clusters) or len({row[1] for row in rows}) != len(clusters):
+            raise ValueError(
+                f"Ranking must contain each candidate exactly once: {task}"
+            )
+        rows.sort(key=lambda item: (-item[2], item[1]))
         selected = rows[0]
-        max_score = max(score for _, _, score in rows)
-        choices[task] = (selected[1], selected[2] / max(max_score, 1e-12))
+        if selected[2] <= 0:
+            raise ValueError(f"No positive affinity for task {task}")
+        # This is a hard task teacher, not a calibrated confidence estimate.
+        choices[task] = (selected[1], 1.0)
     missing = sorted(set(settings["tasks"]) - set(choices))
     if missing:
-        raise ValueError(f"Affinity ranking has no configured expert for tasks: {missing}")
+        raise ValueError(
+            f"Affinity ranking has no configured expert for tasks: {missing}"
+        )
 
     # Old A--E config generation never imports the tokenizer. Matching runs
     # already require OPENPI_DATA_HOME to contain the PaliGemma tokenizer.
@@ -88,7 +109,14 @@ def _matching_tables(settings, clusters, ranking_path):
     for prompt, task in _episode_prompts(settings):
         cluster, confidence = choices[task]
         tokens, mask = tokenizer.tokenize(prompt)
-        key = (tuple(int(value) for value in tokens), tuple(bool(value) for value in mask))
+        key = (
+            tuple(int(value) for value in tokens),
+            tuple(bool(value) for value in mask),
+        )
+        if key in rows and rows[key]["expert"] != cluster_to_expert[cluster]:
+            raise ValueError(
+                f"Tokenized prompt maps to conflicting teacher experts: {prompt!r}"
+            )
         rows[key] = {
             "tokens": list(key[0]),
             "mask": list(key[1]),
@@ -106,7 +134,9 @@ def _matching_tables(settings, clusters, ranking_path):
         "matching_bias_decay_steps": 2000,
         "matching_loss_weight": 1e-3,
         "matching_task_to_cluster": {
-            task: choices[task][0] for task in sorted(choices) if task in settings["tasks"]
+            task: choices[task][0]
+            for task in sorted(choices)
+            if task in settings["tasks"]
         },
         "matching_scope": "configured_expert_bank",
         "matching_ranking": str(ranking_path),
@@ -126,11 +156,6 @@ def main():
     parser.add_argument("--pretrained-params", type=Path)
     parser.add_argument("--bank-path", type=Path)
     parser.add_argument("--bank-metadata", type=Path)
-    parser.add_argument(
-        "--cluster-training-summary",
-        type=Path,
-        help="Optional all-cluster training_summary.json used when prepare builds a bank",
-    )
     parser.add_argument("--matching-ranking", type=Path, default=DEFAULT_RANKING)
     parser.add_argument("--entropy-weight", type=float, default=1e-3)
     parser.add_argument("--pairwise-weight", type=float, default=1e-3)
@@ -144,10 +169,6 @@ def main():
         value = getattr(args, key)
         if value is not None:
             settings[key] = str(value.expanduser().resolve())
-    if args.cluster_training_summary is not None:
-        settings["cluster_training_summaries"] = [
-            str(args.cluster_training_summary.expanduser().resolve())
-        ]
     if args.matching_ranking is not None:
         args.matching_ranking = args.matching_ranking.expanduser().resolve()
     setup(settings)
@@ -156,8 +177,13 @@ def main():
     # its expert order. F8 keeps the checked-in eight-expert order.
     metadata = json.loads(Path(settings["bank_metadata"]).read_text())
     if args.variant == "F32":
-        if len(metadata.get("cluster_order", [])) != 32:
-            raise ValueError("F32 requires bank metadata with exactly 32 experts")
+        order = metadata.get("cluster_order", [])
+        if (
+            len(order) != 32
+            or any(type(k) is not int for k in order)
+            or set(order) != set(range(32))
+        ):
+            raise ValueError("F32 requires exactly the unique cluster IDs 0..31")
         settings["clusters"] = list(metadata["cluster_order"])
     elif args.variant == "F8" and len(metadata.get("cluster_order", [])) != 8:
         raise ValueError("F8 requires bank metadata with exactly 8 experts")
@@ -183,24 +209,54 @@ def main():
         "regularization_warmup": 500,
         "lora_lr_scale": args.lora_lr_scale
         if args.lora_lr_scale is not None
-        else ({"C_LR2": 2.0, "D_LR1": 1.0, "E_LR1": 1.0}.get(
-            args.variant, 0.5 if args.variant in {"B", "D", "E"} else 1.0
-        )),
-        "matching_enabled": False,
+        else (
+            {"C_LR2": 2.0, "D_LR1": 1.0, "E_LR1": 1.0}.get(
+                args.variant, 0.5 if args.variant in {"B", "D", "E"} else 1.0
+            )
+        ),
     }
     if args.variant in MATCHING:
-        experiment.update(_matching_tables(settings, list(settings["clusters"]), args.matching_ranking))
+        experiment.update(
+            _matching_tables(
+                settings, list(settings["clusters"]), args.matching_ranking
+            )
+        )
+        # Pin the evidence used to generate the teacher; absolute paths alone
+        # do not identify which ranking or dataset metadata was used.
+        meta = Path(settings["dataset_root"]) / settings["joint_repo"] / "meta"
+        settings["matching_source_sha256"] = {
+            str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (
+                args.matching_ranking,
+                meta / "episodes.jsonl",
+                meta / "source_episodes.jsonl",
+            )
+        }
     settings["experiment"] = experiment
     if metadata["cluster_order"] != settings["clusters"]:
         raise ValueError("Bank cluster order differs from configuration")
     settings["experiment_bank_sha256"] = metadata["sha256"]
+    from prepare import validate_reusable_bank
+
+    validate_reusable_bank(settings)
 
     from pi0_cluster_router.experiments.config import build_experiment_config
 
     build_experiment_config(settings, HERE / "runs/_config_check")
     output = args.output or HERE / "experiments/generated" / f"{args.variant}.json"
-    if output.exists() and json.loads(output.read_text()) != settings:
-        raise FileExistsError(f"Config differs: choose a new --output: {output}")
+    if output.exists():
+        existing = json.loads(output.read_text())
+        # The first LR release wrote an explicit disabled flag. Treat it as
+        # equivalent to the original default, but preserve the file verbatim
+        # so a run using that exact config remains resumable.
+        candidate = json.loads(json.dumps(settings))
+        for config in (existing, candidate):
+            if config.get("experiment", {}).get("matching_enabled") is False:
+                config["experiment"].pop("matching_enabled")
+        if existing != candidate:
+            raise FileExistsError(f"Config differs: choose a new --output: {output}")
+        print(output.resolve())
+        return
     write_json(output, settings)
     print(output.resolve())
 

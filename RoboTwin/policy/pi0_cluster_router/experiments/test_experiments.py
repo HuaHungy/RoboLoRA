@@ -2,6 +2,8 @@ from pathlib import Path
 import sys
 import unittest
 import dataclasses
+import os
+import subprocess
 from unittest import mock
 import numpy as np
 import jax
@@ -127,14 +129,17 @@ class ExperimentTests(unittest.TestCase):
             }
         )
         grads = jax.tree.map(jnp.ones_like, params)
-        tx = GroupedAdamW(0.5).create(lambda step: jnp.asarray(1e-3))
-        state = tx.init(params)
-        update, state = jax.jit(tx.update)(grads, state, params)
-        np.testing.assert_allclose(
-            update["lora_bank_a"].value, update["lora_router_in"].value * 0.5, rtol=1e-6
-        )
-        update2, _ = tx.update(grads, state, optax.apply_updates(params, update))
-        self.assertTrue(all(np.isfinite(x).all() for x in jax.tree.leaves(update2)))
+        for scale in (0.5, 1.0, 2.0):
+            tx = GroupedAdamW(scale).create(lambda step: jnp.asarray(1e-3))
+            state = tx.init(params)
+            update, state = jax.jit(tx.update)(grads, state, params)
+            np.testing.assert_allclose(
+                update["lora_bank_a"].value,
+                update["lora_router_in"].value * scale,
+                rtol=1e-6,
+            )
+            update2, _ = tx.update(grads, state, optax.apply_updates(params, update))
+            self.assertTrue(all(np.isfinite(x).all() for x in jax.tree.leaves(update2)))
 
     def test_equal_group_rates_match_legacy_adamw(self):
         from openpi.training.optimizer import AdamW
@@ -212,6 +217,50 @@ class ExperimentTests(unittest.TestCase):
             Options(pairwise_weight=0.1)
 
     def test_tiny_real_pi0_forward_grad_update_and_restore(self):
+        self._tiny_real_pi0_forward_grad_update_and_restore(("A",))
+
+    def test_tiny_legacy_E(self):
+        self._tiny_real_pi0_forward_grad_update_and_restore(("E",))
+
+    def test_tiny_C_LR2(self):
+        self._tiny_real_pi0_forward_grad_update_and_restore(("C_LR2",))
+
+    def test_tiny_D_LR1(self):
+        self._tiny_real_pi0_forward_grad_update_and_restore(("D_LR1",))
+
+    def test_tiny_E_LR1(self):
+        self._tiny_real_pi0_forward_grad_update_and_restore(("E_LR1",))
+
+    def test_tiny_F8(self):
+        self._tiny_real_pi0_forward_grad_update_and_restore(("F8",))
+
+    def test_tiny_F32(self):
+        self._tiny_real_pi0_forward_grad_update_and_restore(("F32",))
+
+    def _tiny_real_pi0_forward_grad_update_and_restore(self, variants):
+        # Production runs one model configuration per process. Isolate these
+        # mocked architectures too: this environment's CPU XLA compiler can
+        # abort when several different full training graphs share a process.
+        # A child failure propagates; no test or JIT compilation is skipped.
+        if os.environ.get("ROUTER_TINY_TEST_CHILD") != "1":
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    str(HERE / "experiments"),
+                    "-p",
+                    "test_experiments.py",
+                    "-k",
+                    self._testMethodName,
+                    "-v",
+                ],
+                env={**os.environ, "ROUTER_TINY_TEST_CHILD": "1"},
+                check=True,
+            )
+            return
         from openpi.models import gemma, siglip
         from openpi.models.pi0 import Pi0
         from openpi.training import utils
@@ -254,14 +303,28 @@ class ExperimentTests(unittest.TestCase):
             mock.patch.object(gemma, "PALIGEMMA_VOCAB_SIZE", 128),
             mock.patch.object(siglip, "Module", TinyVision),
         ):
-            for variant in ("A", "E"):
+            for variant in variants:
+                teacher = variant in ("F8", "F32")
+                bank_size = 32 if variant == "F32" else 8
+                settings["clusters"] = list(range(bank_size))
+                train_bank = variant not in ("A", "C_LR2")
                 settings["experiment"] = dataclasses.asdict(
                     Options(
                         variant=variant,
-                        train_bank=variant == "E",
-                        grouped_balance=variant == "E",
-                        entropy_weight=0.001 if variant == "E" else 0.0,
-                        pairwise_weight=0.001 if variant == "E" else 0.0,
+                        train_bank=train_bank,
+                        grouped_balance=variant != "A",
+                        entropy_weight=0.001 if variant != "A" else 0.0,
+                        pairwise_weight=0.001
+                        if variant in ("E", "E_LR1", "F8", "F32")
+                        else 0.0,
+                        lora_lr_scale=2.0 if variant == "C_LR2" else 1.0,
+                        matching_enabled=teacher,
+                        matching_prompt_token_ids=((1, 1),) if teacher else (),
+                        matching_prompt_token_mask=((True, True),) if teacher else (),
+                        matching_prompt_expert_indices=(bank_size - 1,)
+                        if teacher
+                        else (),
+                        matching_prompt_confidences=(1.0,) if teacher else (),
                     )
                 )
                 cfg = build_config(settings, HERE / "runs/_test")
@@ -279,11 +342,47 @@ class ExperimentTests(unittest.TestCase):
                         value.value = jnp.full(value.value.shape, 0.05)
                 nnx.update(model, state)
                 obs = cfg.model.fake_obs(batch_size=2)
+                obs = dataclasses.replace(
+                    obs,
+                    tokenized_prompt=jnp.ones((2, 2), dtype=jnp.int32),
+                    tokenized_prompt_mask=jnp.ones((2, 2), dtype=bool),
+                )
                 actions = cfg.model.fake_act(batch_size=2)
                 loss, metrics = model.compute_loss_with_metrics(
                     jax.random.key(2), obs, actions, train=False
                 )
                 self.assertTrue(np.isfinite(loss))
+                if teacher:
+                    self.assertEqual(float(metrics["matching_loss"]), 0.0)
+                    self.assertEqual(float(metrics["matching_bias"]), 0.0)
+                    _, early = model.compute_loss_with_metrics(
+                        jax.random.key(2), obs, actions, train=True, step=0
+                    )
+                    self.assertEqual(float(early["matching_valid_fraction"]), 1.0)
+                    self.assertGreater(float(early["matching_loss"]), 0.0)
+                    late_loss, late = model.compute_loss_with_metrics(
+                        jax.random.key(2), obs, actions, train=True, step=2000
+                    )
+                    self.assertEqual(float(late["matching_loss"]), 0.0)
+                    self.assertEqual(float(late["matching_bias"]), 0.0)
+                    guided_options = model.experiment_options
+                    # Both closed-loop inference and post-ramp training must
+                    # be identical to E with the same tensors and RNG.
+                    guided_actions = model.sample_actions(
+                        jax.random.key(4), obs, num_steps=2
+                    )
+                    model.experiment_options = dataclasses.replace(
+                        guided_options, matching_enabled=False
+                    )
+                    plain_loss, _ = model.compute_loss_with_metrics(
+                        jax.random.key(2), obs, actions, train=True, step=2000
+                    )
+                    plain_actions = model.sample_actions(
+                        jax.random.key(4), obs, num_steps=2
+                    )
+                    np.testing.assert_allclose(late_loss, plain_loss, rtol=1e-6)
+                    np.testing.assert_array_equal(guided_actions, plain_actions)
+                    model.experiment_options = guided_options
                 if variant == "A":
                     expected = Pi0.compute_loss(
                         model, jax.random.key(2), obs, actions, train=False
@@ -300,8 +399,8 @@ class ExperimentTests(unittest.TestCase):
                     ema_decay=None,
                 )
                 updated, info = jax.jit(
-                    lambda s: train_step(cfg, jax.random.key(3), s, (obs, actions))
-                )(state)
+                    lambda rng, s, batch: train_step(cfg, rng, s, batch)
+                )(jax.random.key(3), state, (obs, actions))
                 self.assertEqual(int(updated.step), 1)
                 self.assertTrue(np.isfinite(float(info["loss"])))
                 frozen_before = params.filter(nnx.Not(cfg.trainable_filter))
@@ -313,7 +412,7 @@ class ExperimentTests(unittest.TestCase):
                 restored = cfg.model.load(updated.params.to_pure_dict())
                 tokens, mask, _ = restored.embed_prefix(obs)
                 route = restored.compute_lora_routing(tokens, mask)
-                self.assertEqual(route.shape, (2, 10, 8))
+                self.assertEqual(route.shape, (2, 10, bank_size))
                 self.assertTrue(np.isfinite(np.asarray(route)).all())
 
 
