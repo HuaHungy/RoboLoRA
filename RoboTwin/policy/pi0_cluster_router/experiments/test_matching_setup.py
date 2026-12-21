@@ -29,6 +29,23 @@ from prepare import build_bank, validate_reusable_bank
 
 
 class MatchingSetupTests(unittest.TestCase):
+    def test_c_learning_rate_variants_are_independent(self):
+        expected = {
+            "C_LR2": (1e-5, 2.0),
+            "C_LR2_ROUTER2": (2e-5, 1.0),
+            "C_LR4": (1e-5, 4.0),
+            "C_LR4_ROUTER2": (2e-5, 2.0),
+        }
+        self.assertEqual(make_config.LR_VARIANTS, expected)
+        for variant, (_, lora_scale) in expected.items():
+            options = Options(
+                variant=variant,
+                entropy_weight=1e-3,
+                grouped_balance=True,
+                lora_lr_scale=lora_scale,
+            )
+            self.assertEqual(options.lora_lr_scale, lora_scale)
+
     def test_queue_order_and_failure_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

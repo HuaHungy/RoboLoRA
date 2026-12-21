@@ -1,12 +1,15 @@
 # 新五组 Router 实验：学习率与亲和度引导
 
-本文是 `C_LR2 / D_LR1 / E_LR1 / F8 / F32` 的服务器执行入口。旧 A–E 的配置、默认学习率和队列保持原样，旧实验见 [SERVER_ROUTER_ABLATIONS.md](SERVER_ROUTER_ABLATIONS.md)。本轮全部从 Pi0 base 和历史 Bank 开始，不从旧 Router checkpoint 续训。
+本文是 `C_LR2 / C_LR2_ROUTER2 / C_LR4 / C_LR4_ROUTER2 / D_LR1 / E_LR1 / F8 / F32` 的服务器执行入口。旧 A–E 的配置、默认学习率和队列保持原样，旧实验见 [SERVER_ROUTER_ABLATIONS.md](SERVER_ROUTER_ABLATIONS.md)。本轮全部从 Pi0 base 和历史 Bank 开始，不从旧 Router checkpoint 续训。
 
 ## 1. 实验定义
 
 | 版本 | 历史专家 | 新残差 | Router peak LR | LoRA peak LR | 正则与教师 |
 |---|---|---|---:|---:|---|
 | C_LR2 | 冻结8个 | 训练 | 1e-5 | 2e-5 | C 的 Top-3 熵 + 分组均衡 |
+| C_LR2_ROUTER2 | 冻结8个 | 训练 | 2e-5 | 2e-5 | C 的 Top-3 熵 + 分组均衡 |
+| C_LR4 | 冻结8个 | 训练 | 1e-5 | 4e-5 | C 的 Top-3 熵 + 分组均衡 |
+| C_LR4_ROUTER2 | 冻结8个 | 训练 | 2e-5 | 4e-5 | C 的 Top-3 熵 + 分组均衡 |
 | D_LR1 | 训练8个 | 无 | 1e-5 | 1e-5 | D 的 Top-3 熵 + 分组均衡 |
 | E_LR1 | 训练8个 | 无 | 1e-5 | 1e-5 | D + pairwise |
 | F8 | 训练8个 | 无 | 1e-5 | 1e-5 | E_LR1 + 8簇范围内的任务教师 |
@@ -14,7 +17,7 @@
 
 共同设置：十任务各10条，共100条；全局 batch32；5000个优化步（不是5000个epoch）；训练 seed42；warmup500；Top-3；保存并保留1000/2000/3000/4000/5000。Pi0主干、视觉编码器、控制投射层全部冻结。共享归一化沿用同一100条数据。
 
-Router 在500步附近达到 peak，余弦衰减至5000步的 `2.5e-6`。LoRA 学习率在整个 schedule 上乘比例，所以 C_LR2 末期为 `5e-6`，其余四组为 `2.5e-6`；C_LR2 的残差缩放参数也属于 LoRA 优化器组。熵权重、分组均衡权重均为 `0.001`；pairwise 权重 `0.001`、阈值 `0.8`。这些设置与对应旧版本保持一致，只有表中指定项改变。
+Router 在500步附近达到 peak，之后按5000步余弦衰减。LoRA 学习率在整个 schedule 上乘比例：C_LR2 末期为 `5e-6`；C_LR2_ROUTER2 为 `5e-6/5e-6`；C_LR4 为 `2.5e-6/1e-5`；C_LR4_ROUTER2 为 `5e-6/1e-5`（前者为 Router，后者为残差 LoRA）。C 系列的残差缩放参数也属于 LoRA 优化器组。熵权重和分组均衡权重均为 `0.001`。这些设置与 C_LR2 保持一致，只有表中指定的学习率改变。
 
 ## 2. F8/F32 具体匹配的是什么
 
@@ -84,7 +87,7 @@ summary 中 checkpoint 路径须在本服务器可访问；相对路径以 summa
 ## 5. 配置生成、预处理与测试
 
 ```bash
-for variant in C_LR2 D_LR1 E_LR1 F8; do
+for variant in C_LR2 C_LR2_ROUTER2 C_LR4 C_LR4_ROUTER2 D_LR1 E_LR1 F8; do
   JAX_PLATFORMS=cpu "$PY" "$EXP/make_config.py" --variant "$variant" \
     --bank-path "$BANK8.npz" --bank-metadata "$BANK8.json" || exit 1
 done
@@ -100,15 +103,15 @@ JAX_PLATFORMS=cpu "$PY" -m unittest discover -s "$ROUTER/tests" -p 'test_router_
 准备共享归一化并复核 Bank：
 
 ```bash
-for variant in C_LR2 D_LR1 E_LR1 F8 F32; do
+for variant in C_LR2 C_LR2_ROUTER2 C_LR4 C_LR4_ROUTER2 D_LR1 E_LR1 F8 F32; do
   VARIANT="$variant" STAGE=prepare bash "$EXP/run.sh" || exit 1
 done
 ```
 
-四个8专家版本单卡两步测试，F32用两卡两步测试（全局batch仍32）：
+七个8专家版本单卡两步测试，F32用两卡两步测试（全局batch仍32）：
 
 ```bash
-for variant in C_LR2 D_LR1 E_LR1 F8; do
+for variant in C_LR2 C_LR2_ROUTER2 C_LR4 C_LR4_ROUTER2 D_LR1 E_LR1 F8; do
   VARIANT="$variant" GPU_IDS=0 RUN_NAME="router_ablation_${variant}_smoke" \
     bash "$EXP/run.sh" --train-steps 2 --save-interval 1 --keep-period 1 || exit 1
 done
@@ -117,6 +120,18 @@ VARIANT=F32 GPU_IDS=0,1 FSDP_DEVICES=2 RUN_NAME=router_ablation_F32_smoke \
 ```
 
 只有所有检查通过后再启动正式队列；smoke失败时查看对应run日志，不要继续下一节。smoke使用独立目录，不混入正式5000步结果。重复smoke需使用新run名称或先保留/清理旧smoke目录。
+
+三个 C 学习率扩展不加入原有五组队列，建议在空闲 GPU 上单独运行，避免改变原队列的实验顺序：
+
+```bash
+for variant in C_LR2_ROUTER2 C_LR4 C_LR4_ROUTER2; do
+  VARIANT="$variant" GPU_IDS=0 \
+    RUN_NAME="router_ablation_${variant}_ten100_b32_s5000" \
+    bash "$EXP/run.sh"
+done
+```
+
+如果要并行测试，必须给每个版本分配不同 GPU，并为每个版本使用独立 `RUN_NAME`。三组都从 `pi0_base` 和同一个8专家 Bank 开始，不能从 C_LR2 checkpoint 续训，否则学习率对比会混入不同的优化器状态。
 
 F32同时训练32个历史专家，约16亿个LoRA参数，pairwise也从28对增加到496对/层/组。两卡不保证一定能装下batch32；必须以实际smoke为准。若8专家单卡也不足，改为每次两卡运行一组，使用 `GPU_IDS=0,1 FSDP_DEVICES=2`，不要启动下面的双队列。CPU小模型测试不能替代实际GPU显存验证。
 

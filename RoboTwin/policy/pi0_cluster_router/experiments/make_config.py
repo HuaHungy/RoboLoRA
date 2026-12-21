@@ -2,7 +2,8 @@
 
 The historical A--E names are kept unchanged. New names are deliberately
 explicit so their checkpoints cannot be confused with an earlier run:
-``C_LR2``, ``D_LR1``, ``E_LR1``, ``F8`` and ``F32``.
+``C_LR2``, ``C_LR2_ROUTER2``, ``C_LR4``, ``C_LR4_ROUTER2``,
+``D_LR1``, ``E_LR1``, ``F8`` and ``F32``.
 """
 
 import argparse
@@ -18,11 +19,27 @@ REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 from common import read_settings, setup, write_json
 
-VARIANTS = ("A", "B", "C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32")
+VARIANTS = (
+    "A", "B", "C", "D", "E", "C_LR2", "C_LR2_ROUTER2", "C_LR4",
+    "C_LR4_ROUTER2", "D_LR1", "E_LR1", "F8", "F32",
+)
 TRAIN_BANK = {"B", "D", "E", "D_LR1", "E_LR1", "F8", "F32"}
-REGULARIZED = {"C", "D", "E", "C_LR2", "D_LR1", "E_LR1", "F8", "F32"}
+REGULARIZED = {
+    "C", "D", "E", "C_LR2", "C_LR2_ROUTER2", "C_LR4", "C_LR4_ROUTER2",
+    "D_LR1", "E_LR1", "F8", "F32",
+}
 PAIRWISE = {"E", "E_LR1", "F8", "F32"}
 MATCHING = {"F8", "F32"}
+
+# The optimizer has one cosine schedule. These pairs express the desired
+# independent peak rates without changing the optimizer state layout:
+# router_peak_lr, residual_lora_scale relative to that router schedule.
+LR_VARIANTS = {
+    "C_LR2": (1e-5, 2.0),
+    "C_LR2_ROUTER2": (2e-5, 1.0),
+    "C_LR4": (1e-5, 4.0),
+    "C_LR4_ROUTER2": (2e-5, 2.0),
+}
 DEFAULT_RANKING = HERE / "experiments/ten_task_cluster_ranking.csv"
 
 
@@ -209,12 +226,13 @@ def main():
         "regularization_warmup": 500,
         "lora_lr_scale": args.lora_lr_scale
         if args.lora_lr_scale is not None
-        else (
-            {"C_LR2": 2.0, "D_LR1": 1.0, "E_LR1": 1.0}.get(
-                args.variant, 0.5 if args.variant in {"B", "D", "E"} else 1.0
-            )
-        ),
+        else LR_VARIANTS.get(
+            args.variant,
+            (1e-5, 0.5 if args.variant in {"B", "D", "E"} else 1.0),
+        )[1],
     }
+    if args.variant in LR_VARIANTS:
+        settings["peak_lr"] = LR_VARIANTS[args.variant][0]
     if args.variant in MATCHING:
         experiment.update(
             _matching_tables(
